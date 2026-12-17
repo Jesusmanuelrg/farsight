@@ -1,46 +1,50 @@
 import CoreGraphics
 
-enum Zoom: String, CaseIterable {
-    case wide, normal, close // from farthest to closest
-
-    /// One step closer (+1) or farther (-1), stopping at both ends.
-    func stepped(_ by: Int) -> Zoom {
-        let all = Zoom.allCases
-        return all[min(max(all.firstIndex(of: self)! + by, 0), all.count - 1)]
-    }
-
-    /// Side of the square crop in points. nil means the whole display.
-    var cropSide: CGFloat? {
-        switch self {
-        case .wide: return nil
-        case .normal: return 600
-        case .close: return 300
-        }
-    }
-}
-
 struct Display: Equatable {
     let id: CGDirectDisplayID
     let bounds: CGRect // global points, origin at the top left of the main display
+
+    /// What a crop may cover. Whole even points, so that a crop starts on a chroma sample at every pixel scale.
+    var size: CGSize {
+        CGSize(width: ViewState.even(bounds.width, down: true), height: ViewState.even(bounds.height, down: true))
+    }
 }
 
-/// The one piece of view state. `crop` is in points, local to the display.
+/// The one piece of view state. `crop` is in points, local to the display. It is the square of some side around
+/// some point, cut to the display: at the largest side it is the whole display. The same arithmetic is in
+/// shared/view.ts, where the glasses use it to move the picture before the Mac answers.
 struct ViewState: Equatable {
     var display: Int
-    var zoom: Zoom
     var crop: CGRect
 
+    static let minSide: CGFloat = 150
+    /// One zoom.in or zoom.out. Two of them halve or double the side.
+    static let step: CGFloat = 2.0.squareRoot()
     static let deadZone: CGFloat = 0.15
 
-    /// A new view. The crop centers on the cursor when it is on the target display,
-    /// else on the previous crop's center (same display) or the display center.
-    static func make(display: Int, zoom: Zoom, displays: [Display], cursor: CGPoint, previous: ViewState?) -> ViewState {
-        let index = min(max(display, 0), displays.count - 1)
-        let size = displays[index].bounds.size
-        guard let wanted = zoom.cropSide else {
-            return ViewState(display: index, zoom: zoom, crop: CGRect(origin: .zero, size: size))
+    var side: CGFloat { max(crop.width, crop.height) }
+
+    /// The name the status carries. Sides at or under 300 points show one display pixel or less per picture pixel.
+    func zoomName(displays: [Display]) -> String {
+        let size = displays[display].size
+        if crop.width >= size.width && crop.height >= size.height { return "wide" }
+        return side <= 300 ? "close" : "normal"
+    }
+
+    static func side(named name: String) -> CGFloat? {
+        switch name {
+        case "wide": return .greatestFiniteMagnitude
+        case "normal": return 600
+        case "close": return 300
+        default: return nil
         }
-        let side = min(wanted, size.width, size.height)
+    }
+
+    /// A view of that side. It centers on the cursor when the cursor is on the display,
+    /// else on the previous crop's center (same display) or the display center.
+    static func make(display: Int, side: CGFloat, displays: [Display], cursor: CGPoint, previous: ViewState?) -> ViewState {
+        let index = min(max(display, 0), displays.count - 1)
+        let size = displays[index].size
         let bounds = displays[index].bounds
         var center = CGPoint(x: size.width / 2, y: size.height / 2)
         if bounds.contains(cursor) {
@@ -48,49 +52,83 @@ struct ViewState: Equatable {
         } else if let previous, previous.display == index {
             center = CGPoint(x: previous.crop.midX, y: previous.crop.midY)
         }
-        let crop = CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side)
-        return ViewState(display: index, zoom: zoom, crop: clamp(crop, to: size))
+        let extent = ViewState.extent(side: side, in: size)
+        let crop = CGRect(x: center.x - extent.width / 2, y: center.y - extent.height / 2, width: extent.width, height: extent.height)
+        return ViewState(display: index, crop: clamp(crop, to: size))
+    }
+
+    /// Closer for a factor above one, farther below. The point under the cursor stays where it is in the picture
+    /// when the cursor is in the crop, else the center does.
+    func zoomed(by factor: CGFloat, cursor: CGPoint, displays: [Display]) -> ViewState {
+        guard displays.indices.contains(display), factor > 0 else { return self }
+        let size = displays[display].size
+        let bounds = displays[display].bounds
+        // Whole points, as the cursor travels in the frame view: the glasses must land on the same crop.
+        let local = CGPoint(x: (cursor.x - bounds.minX).rounded(.down), y: (cursor.y - bounds.minY).rounded(.down))
+        let focus = crop.contains(local) ? local : CGPoint(x: crop.midX, y: crop.midY)
+        let extent = ViewState.extent(side: side / factor, in: size)
+        let next = CGRect(
+            x: focus.x - (focus.x - crop.minX) * extent.width / crop.width,
+            y: focus.y - (focus.y - crop.minY) * extent.height / crop.height,
+            width: extent.width, height: extent.height)
+        var state = self
+        state.crop = ViewState.clamp(next, to: size)
+        return state
     }
 
     /// Moves the crop only when the cursor is inside the dead-zone margin of an edge.
     func following(cursor: CGPoint, displays: [Display]) -> ViewState {
-        guard zoom != .wide, displays.indices.contains(display) else { return self }
+        guard displays.indices.contains(display) else { return self }
         let bounds = displays[display].bounds
         guard bounds.contains(cursor) else { return self }
         let p = CGPoint(x: cursor.x - bounds.minX, y: cursor.y - bounds.minY)
-        let margin = crop.width * ViewState.deadZone
+        let margin = min(crop.width, crop.height) * ViewState.deadZone
         var next = crop
         if p.x < crop.minX + margin { next.origin.x = p.x - margin }
         if p.x > crop.maxX - margin { next.origin.x = p.x + margin - crop.width }
         if p.y < crop.minY + margin { next.origin.y = p.y - margin }
         if p.y > crop.maxY - margin { next.origin.y = p.y + margin - crop.height }
         var state = self
-        state.crop = ViewState.clamp(next, to: bounds.size)
+        state.crop = ViewState.clamp(next, to: displays[display].size)
         return state
     }
 
-    /// Moves the crop by a fraction of its own size, for a drag on the glasses. The whole display has nowhere to go.
+    /// Moves the crop by a fraction of its own size, for a drag on the glasses.
     func panned(dx: CGFloat, dy: CGFloat, displays: [Display]) -> ViewState {
-        guard zoom != .wide, displays.indices.contains(display) else { return self }
+        guard displays.indices.contains(display) else { return self }
         var state = self
         state.crop.origin.x += dx * crop.width
         state.crop.origin.y += dy * crop.height
-        state.crop = ViewState.clamp(state.crop, to: displays[display].bounds.size)
+        state.crop = ViewState.clamp(state.crop, to: displays[display].size)
         return state
+    }
+
+    static func even(_ value: CGFloat, down: Bool = false) -> CGFloat {
+        2 * (down ? (value / 2).rounded(.down) : (value / 2).rounded())
+    }
+
+    private static func extent(side: CGFloat, in size: CGSize) -> CGSize {
+        let wanted = even(min(max(side, minSide), max(size.width, size.height)))
+        return CGSize(width: min(wanted, size.width), height: min(wanted, size.height))
     }
 
     private static func clamp(_ rect: CGRect, to size: CGSize) -> CGRect {
         var r = rect
-        r.origin.x = min(max(r.origin.x.rounded(), 0), size.width - r.width)
-        r.origin.y = min(max(r.origin.y.rounded(), 0), size.height - r.height)
+        r.origin.x = min(max(even(r.origin.x), 0), size.width - r.width)
+        r.origin.y = min(max(even(r.origin.y), 0), size.height - r.height)
         return r
     }
+}
 
-    /// Where the source lands in the 600x600 output: aspect fit, centered.
-    var destinationRect: CGRect {
-        let w = CGFloat(Video.width), h = CGFloat(Video.height)
-        let scale = min(w / crop.width, h / crop.height)
-        let dw = (crop.width * scale).rounded(), dh = (crop.height * scale).rounded()
-        return CGRect(x: ((w - dw) / 2).rounded(), y: ((h - dh) / 2).rounded(), width: dw, height: dh)
+/// Where a crop lands in the picture: aspect fit, centered, on even pixels. `fit` in shared/view.ts.
+struct Fit {
+    let x: Int, y: Int, width: Int, height: Int
+
+    init(_ size: CGSize) {
+        let scale = min(CGFloat(Video.width) / size.width, CGFloat(Video.height) / size.height)
+        width = min(Video.width, 2 * Int((size.width * scale / 2).rounded()))
+        height = min(Video.height, 2 * Int((size.height * scale / 2).rounded()))
+        x = 2 * ((Video.width - width) / 4)
+        y = 2 * ((Video.height - height) / 4)
     }
 }

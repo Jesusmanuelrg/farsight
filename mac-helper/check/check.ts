@@ -4,12 +4,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRecordParser } from "../../bridge/src/parse.ts";
 import { VIDEO, type HelperStatus, type Zoom } from "../../shared/protocol.ts";
+import { readView, type Crop } from "../../shared/view.ts";
 
 const root = join(import.meta.dir, "..");
 const out = join(import.meta.dir, "out");
 mkdirSync(out, { recursive: true });
 
-type Frame = { at: number; key: boolean; bytes: number; captureMs: number };
+type Frame = { at: number; key: boolean; bytes: number; captureMs: number; crop: Crop };
 const frames: Frame[] = [];
 const statuses: { at: number; status: HelperStatus }[] = [];
 const logs: string[] = [];
@@ -24,7 +25,8 @@ const send = (cmd: object) => { helper.stdin.write(JSON.stringify(cmd) + "\n"); 
 
 const feed = createRecordParser((record) => {
   if (record.type === "video") {
-    frames.push({ at: now(), key: record.key, bytes: record.accessUnit.length, captureMs: record.captureMs });
+    const { crop } = readView(new DataView(record.view.buffer, record.view.byteOffset));
+    frames.push({ at: now(), key: record.key, bytes: record.accessUnit.length, captureMs: record.captureMs, crop });
     chunks.push(record.accessUnit.slice());
   } else if (record.type === "status") {
     statuses.push({ at: now(), status: record.status });
@@ -72,16 +74,23 @@ const other = (home + 1) % first.displayCount;
 if (home !== first.view.display) send({ view: { display: home, zoom: "wide" } });
 
 // One snapshot per zoom: the last frame before the next view change.
+// A zoom is the same capture cut another way, so it must come without a key frame. Another display is another capture.
+const SIDES: Record<Zoom, number> = { wide: Infinity, normal: 600, close: 300 };
 const snapshots: { zoom: Zoom; display: number; frame: number }[] = [];
 async function showView(display: number, zoom: Zoom, holdMs: number) {
   const framesBefore = frames.length, statusBefore = statuses.length;
+  const sameDisplay = statuses.at(-1)!.status.view.display === display;
   const sentAt = now();
   send({ view: { display, zoom } });
   await waitFor(`status for ${zoom}`, () => statuses.length > statusBefore, 1000);
-  const got = statuses.at(-1)!.status.view;
-  if (got.display !== display || got.zoom !== zoom) failures.push(`status says ${JSON.stringify(got)} after asking for ${display}/${zoom}`);
-  const arrived = await waitFor(`key frame for ${zoom}`, () => frames.slice(framesBefore).some((f) => f.key), 2000);
-  if (arrived) console.log(`view ${display}/${zoom}: key frame after ${(frames.slice(framesBefore).find((f) => f.key)!.at - sentAt).toFixed(0)} ms`);
+  const got = statuses.at(-1)!.status;
+  if (got.view.display !== display || got.view.zoom !== zoom) failures.push(`status says ${JSON.stringify(got.view)} after asking for ${display}/${zoom}`);
+  const side = Math.min(SIDES[zoom], Math.max(got.displaySize.width, got.displaySize.height));
+  const shows = (f: Frame) => Math.max(f.crop.width, f.crop.height) === side && (sameDisplay || f.key);
+  const arrived = await waitFor(`a frame of ${zoom}`, () => frames.slice(framesBefore).some(shows), 2000);
+  const index = framesBefore + frames.slice(framesBefore).findIndex(shows);
+  if (arrived) console.log(`view ${display}/${zoom}: ${frames[index]!.key ? "key" : "delta"} frame of ${frames[index]!.bytes} bytes after ${(frames[index]!.at - sentAt).toFixed(0)} ms, crop ${JSON.stringify(frames[index]!.crop)}`);
+  if (arrived && sameDisplay && frames.slice(framesBefore, index + 1).some((f) => f.key)) failures.push(`the zoom to ${zoom} came with a key frame`);
   await sleep(holdMs);
   snapshots.push({ zoom, display, frame: frames.length - 1 });
 }

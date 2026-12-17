@@ -13,16 +13,19 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     private var scDisplays: [CGDirectDisplayID: SCDisplay] = [:]
 
     private var view: ViewState
-    private var applied: ViewState? // what the stream is configured for
-    private var updating = false
-    private var holdFrames = false // a view change is in flight: frames are from a mixed configuration
+    private var captured: Int // the display the stream is configured for
+    private var switching = false // a display change is in flight: frames are from a mixed configuration
 
     private var stream: SCStream?
     private var encoder: Encoder?
-    private var lastBuffer: CVPixelBuffer?
+    private var cropper: Cropper?
+    private var lastBuffer: CVPixelBuffer? // the whole display, as last captured
     private var lastPTS = CMTime.invalid
     private var needKey = true
     private var viewGeneration = 0
+    private var encodedView: ViewState?
+    private var lastEncodeAt = DispatchTime(uptimeNanoseconds: 0)
+    private var recropPending = false
 
     private var timer: DispatchSourceTimer?
     private var ticks = 0
@@ -43,17 +46,20 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
             .map { Display(id: $0, bounds: CGDisplayBounds($0)) }
             .sorted { ($0.bounds.minX, $0.bounds.minY) < ($1.bounds.minX, $1.bounds.minY) }
         let main = displays.firstIndex { $0.id == CGMainDisplayID() } ?? 0
-        view = ViewState.make(display: main, zoom: .wide, displays: displays,
+        view = ViewState.make(display: main, side: .greatestFiniteMagnitude, displays: displays,
                               cursor: Helper.cursor(), previous: nil)
+        captured = main
         super.init()
     }
 
     func start() {
         queue.async { [self] in
-            encoder = Encoder(bitrate: Video.bitrate) { [writer] key, captureMs, unit in
-                writer.video(key: key, captureMs: captureMs, accessUnit: unit)
+            encoder = Encoder(bitrate: Video.bitrate) { [writer] key, captureMs, view, unit in
+                writer.video(key: key, captureMs: captureMs, view: view, accessUnit: unit)
             }
             if encoder == nil { writer.log("could not create the H.264 encoder") }
+            cropper = Cropper()
+            if cropper == nil { writer.log("could not create the picture buffers") }
             // A helper that died during a talk left Skydive listening and the input on the virtual microphone.
             skydiveQueue.async { [self] in
                 for problem in Skydive.closeOpenTalk() { writer.log(problem) }
@@ -77,10 +83,11 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [self] in
             switch command {
             case .step(let step): apply(step)
-            case .view(let display, let zoom): setView(display: display, zoom: zoom)
+            case .view(let display, let side): setView(display: display, side: side)
+            case .zoom(let factor): zoom(by: factor)
             case .pan(let dx, let dy):
                 view = view.panned(dx: dx, dy: dy, displays: displays)
-                reconcile()
+                viewChanged()
             case .keyframe: keyFrameNow()
             case .bitrate(let bitrate): encoder?.setBitrate(min(max(bitrate, 50_000), 5_000_000))
             case .skydive(let action): skydive(action)
@@ -100,43 +107,52 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // MARK: View state
 
-    private func setView(display: Int, zoom: Zoom) {
-        view = ViewState.make(display: display, zoom: zoom, displays: displays, cursor: Helper.cursor(), previous: view)
-        reconcile()
+    private func setView(display: Int, side: CGFloat) {
+        view = ViewState.make(display: display, side: side, displays: displays, cursor: Helper.cursor(), previous: view)
+        viewChanged()
+        sendStatus(force: true)
+    }
+
+    private func zoom(by factor: CGFloat) {
+        view = view.zoomed(by: factor, cursor: Helper.cursor(), displays: displays)
+        viewChanged()
+        // Nothing to change at either end: the sender still hears back.
         sendStatus(force: true)
     }
 
     /// A step relative to the current view. Steps run one after another on `queue`, so none is lost.
     private func apply(_ step: ViewStep) {
-        var display = view.display
-        var zoom = view.zoom
+        // A single display has no other to go to: the sender still hears back.
+        if displays.count == 1, step == .displayNext || step == .displayPrev { return sendStatus(force: true) }
+        // A whole display stays whole on the next one, whatever their sizes.
+        let side = view.zoomName(displays: displays) == "wide" ? .greatestFiniteMagnitude : view.side
         switch step {
-        case .displayNext: display = (display + 1) % displays.count
-        case .displayPrev: display = (display + displays.count - 1) % displays.count
-        case .zoomIn: zoom = zoom.stepped(1)
-        case .zoomOut: zoom = zoom.stepped(-1)
+        case .displayNext: setView(display: (view.display + 1) % displays.count, side: side)
+        case .displayPrev: setView(display: (view.display + displays.count - 1) % displays.count, side: side)
+        case .zoomIn: zoom(by: ViewState.step)
+        case .zoomOut: zoom(by: 1 / ViewState.step)
         }
-        // Nothing to change (zoom at an end, single display): the sender still hears back.
-        if display == view.display && zoom == view.zoom { return sendStatus(force: true) }
-        setView(display: display, zoom: zoom)
     }
 
     private static func cursor() -> CGPoint {
         CGEvent(source: nil)?.location ?? CGPoint(x: -1, y: -1)
     }
 
+    /// The view follows the cursor only when the cursor moves. A view the wearer dragged away stays put
+    /// until then, and comes back to the cursor when something, such as Skydive, moves it.
+    private func followCursor() {
+        let cursor = Helper.cursor()
+        guard cursor != followedCursor else { return }
+        followedCursor = cursor
+        view = view.following(cursor: cursor, displays: displays)
+    }
+
     private func startTimer() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(33))
         timer.setEventHandler { [self] in
-            // The view follows the cursor only when the cursor moves. A view the wearer dragged away stays put
-            // until then, and comes back to the cursor when something, such as Skydive, moves it.
-            let cursor = Helper.cursor()
-            if cursor != followedCursor {
-                followedCursor = cursor
-                view = view.following(cursor: cursor, displays: displays)
-            }
-            reconcile()
+            followCursor()
+            viewChanged()
             ticks += 1
             if ticks % 30 == 0 { refreshSkydive() } // once a second. The status that follows also picks up permission changes
         }
@@ -154,37 +170,36 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
                     return
                 }
                 scDisplays = Dictionary(content.displays.map { ($0.displayID, $0) }, uniquingKeysWith: { a, _ in a })
-                startStream(view)
+                startStream()
             }
         }
     }
 
-    private func configuration(for state: ViewState) -> SCStreamConfiguration {
+    /// The whole display at its own pixel size. The view is cut out of it afterwards, by `Cropper`.
+    private func configuration(for display: Int) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
-        config.width = Video.width
-        config.height = Video.height
+        let id = displays[display].id
+        let mode = CGDisplayCopyDisplayMode(id)
+        config.width = mode?.pixelWidth ?? Int(displays[display].bounds.width)
+        config.height = mode?.pixelHeight ?? Int(displays[display].bounds.height)
         config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(Video.fps))
         config.showsCursor = true
         config.queueDepth = 5
-        config.scalesToFit = true
-        config.backgroundColor = CGColor.black
-        config.sourceRect = state.crop
-        config.destinationRect = state.destinationRect
         return config
     }
 
-    private func filter(for state: ViewState) -> SCContentFilter? {
-        scDisplays[displays[state.display].id].map { SCContentFilter(display: $0, excludingWindows: []) }
+    private func filter(for display: Int) -> SCContentFilter? {
+        scDisplays[displays[display].id].map { SCContentFilter(display: $0, excludingWindows: []) }
     }
 
-    private func startStream(_ state: ViewState) {
-        guard let filter = filter(for: state) else {
-            writer.log("display \(state.display) cannot be captured")
+    private func startStream() {
+        guard let filter = filter(for: view.display) else {
+            writer.log("display \(view.display) cannot be captured")
             return
         }
-        let stream = SCStream(filter: filter, configuration: configuration(for: state), delegate: self)
+        let stream = SCStream(filter: filter, configuration: configuration(for: view.display), delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
         } catch {
@@ -192,72 +207,84 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         self.stream = stream
-        applied = state
+        captured = view.display
         needKey = true
         stream.startCapture { [self] error in
             if let error { writer.log("capture did not start: \(error.localizedDescription)") }
         }
     }
 
-    /// Brings the stream in line with `view`. One update is in flight at a time; later changes coalesce.
-    private func reconcile() {
-        let state = view
-        guard let stream, let applied, !updating, state != applied else { return }
-        let viewChanged = state.display != applied.display || state.zoom != applied.zoom
-        updating = true
-        holdFrames = viewChanged
-        let config = configuration(for: state)
-        let finish: (Error?) -> Void = { [self] error in
-            queue.async { [self] in
-                if let error { writer.log("capture update failed: \(error.localizedDescription)") }
-                self.applied = state
-                updating = false
-                if viewChanged {
-                    holdFrames = false
-                    lastBuffer = nil
-                    needKey = true
-                    viewGeneration += 1
-                    snapshotIfNoFrame(state, generation: viewGeneration)
-                }
-                reconcile()
-            }
-        }
-        if state.display != applied.display, let filter = filter(for: state) {
-            stream.updateConfiguration(config) { error in
-                if let error { return finish(error) }
-                stream.updateContentFilter(filter, completionHandler: finish)
-            }
-        } else {
-            stream.updateConfiguration(config, completionHandler: finish)
+    /// The view changed, or may have. Another display means a new capture. Anything else is the last
+    /// captured display cut again, at once, without waiting for the screen to change.
+    private func viewChanged() {
+        switchDisplay()
+        guard view != encodedView, !recropPending else { return }
+        let sinceLast = DispatchTime.now().uptimeNanoseconds - lastEncodeAt.uptimeNanoseconds
+        if sinceLast >= Helper.recropGapNs { return recrop() }
+        recropPending = true
+        queue.asyncAfter(deadline: lastEncodeAt + .nanoseconds(Int(Helper.recropGapNs))) { [self] in
+            recropPending = false
+            if view != encodedView { recrop() }
         }
     }
 
-    /// A still display may send nothing after a view change, so the first frame is fetched if none comes.
-    private func snapshotIfNoFrame(_ state: ViewState, generation: Int) {
+    /// A drag sends a pan for every frame the glasses paint. More pictures than that would only queue up.
+    private static let recropGapNs: UInt64 = 12_000_000
+
+    private func recrop() {
+        encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
+    }
+
+    /// Points the stream at the display of `view`. One change is in flight at a time; later ones coalesce.
+    private func switchDisplay() {
+        let target = view.display
+        guard let stream, !switching, target != captured, let filter = filter(for: target) else { return }
+        switching = true
+        let finish: (Error?) -> Void = { [self] error in
+            queue.async { [self] in
+                if let error { writer.log("capture update failed: \(error.localizedDescription)") }
+                captured = target
+                switching = false
+                lastBuffer = nil
+                needKey = true
+                viewGeneration += 1
+                snapshotIfNoFrame(target, generation: viewGeneration)
+                viewChanged()
+            }
+        }
+        stream.updateConfiguration(configuration(for: target)) { error in
+            if let error { return finish(error) }
+            stream.updateContentFilter(filter, completionHandler: finish)
+        }
+    }
+
+    /// A still display may send nothing after a display change, so the first frame is fetched if none comes.
+    private func snapshotIfNoFrame(_ display: Int, generation: Int) {
         queue.asyncAfter(deadline: .now() + .milliseconds(100)) { [self] in
-            guard generation == viewGeneration, lastBuffer == nil, let filter = filter(for: state) else { return }
-            SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: configuration(for: state)) { [self] sample, error in
+            guard generation == viewGeneration, lastBuffer == nil, let filter = filter(for: display) else { return }
+            SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: configuration(for: display)) { [self] sample, error in
                 queue.async { [self] in
                     guard generation == viewGeneration, lastBuffer == nil else { return }
                     guard let pixelBuffer = sample?.imageBuffer else {
-                        writer.log("no frame after the view change: \(error?.localizedDescription ?? "empty snapshot")")
+                        writer.log("no frame after the display change: \(error?.localizedDescription ?? "empty snapshot")")
                         return
                     }
                     lastBuffer = pixelBuffer
-                    encode(pixelBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+                    encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
                 }
             }
         }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, !holdFrames, sampleBuffer.isValid,
+        guard type == .screen, !switching, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pixelBuffer = sampleBuffer.imageBuffer else { return }
         lastBuffer = pixelBuffer
-        encode(pixelBuffer, pts: sampleBuffer.presentationTimeStamp)
+        followCursor()
+        encode(pts: sampleBuffer.presentationTimeStamp)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -270,7 +297,7 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The screen may be still, so answer from the last frame instead of waiting for the next one.
     private func keyFrameNow() {
         needKey = true
-        if let lastBuffer { encode(lastBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock())) }
+        encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
     }
 
     /// Some decoders, the one in the glasses among them, show a frame only once the next one arrives.
@@ -279,14 +306,19 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     private static let pushOutAfterMs = 50
     private var pushOutGeneration = 0
 
-    private func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, pushOut: Bool = false) {
-        guard let encoder else { return }
+    /// Encodes the view of the last captured display.
+    private func encode(pts: CMTime, pushOut: Bool = false) {
+        guard let encoder, let cropper, let lastBuffer, !switching, view.display == captured else { return }
+        let display = displays[view.display]
+        guard let picture = cropper.picture(from: lastBuffer, crop: view.crop, displaySize: display.size) else {
+            return writer.log("could not cut the view out of the display")
+        }
         pushOutGeneration += 1
         if !pushOut {
             let generation = pushOutGeneration
             queue.asyncAfter(deadline: .now() + .milliseconds(Helper.pushOutAfterMs)) { [self] in
-                guard generation == pushOutGeneration, let lastBuffer else { return }
-                encode(lastBuffer, pts: CMClockGetTime(CMClockGetHostTimeClock()), pushOut: true)
+                guard generation == pushOutGeneration else { return }
+                encode(pts: CMClockGetTime(CMClockGetHostTimeClock()), pushOut: true)
             }
         }
         let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
@@ -295,15 +327,22 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         var stamp = pts
         if lastPTS.isValid, stamp <= lastPTS { stamp = lastPTS + CMTime(value: 1, timescale: 1000) }
         lastPTS = stamp
-        let status = encoder.encode(pixelBuffer, pts: stamp, captureMs: captureMs, forceKey: needKey)
+        let cursor = Helper.cursor()
+        let shown = FrameView(
+            crop: view.crop,
+            cursor: display.bounds.contains(cursor) ? CGPoint(x: cursor.x - display.bounds.minX, y: cursor.y - display.bounds.minY) : nil)
+        let status = encoder.encode(picture, pts: stamp, captureMs: captureMs, view: shown, forceKey: needKey)
         if status == noErr { needKey = false } else { writer.log("encode failed: \(status)") }
+        encodedView = view
+        lastEncodeAt = .now()
     }
 
     // MARK: Status and Skydive
 
     private func sendStatus(force: Bool) {
         let status = Status(
-            view: .init(display: view.display, zoom: view.zoom.rawValue),
+            view: .init(display: view.display, zoom: view.zoomName(displays: displays)),
+            displaySize: .init(width: Int(displays[view.display].size.width), height: Int(displays[view.display].size.height)),
             displayCount: displays.count,
             screenCapture: CGPreflightScreenCaptureAccess(),
             accessibility: AXIsProcessTrusted(),

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Mirrors app/shared/protocol.ts. Stdout carries records only: u32 bodyLength | u8 type | body.
@@ -6,6 +7,13 @@ enum Video {
     static let height = 600
     static let fps = 30
     static let bitrate = 350_000
+}
+
+/// What one frame shows: the crop in points of its display, and the cursor when it is on that display.
+struct FrameView {
+    static let noCursor: UInt16 = 0xFFFF // NO_CURSOR in protocol.ts
+    let crop: CGRect
+    let cursor: CGPoint?
 }
 
 /// HELPER_EXIT_BUSY in protocol.ts.
@@ -20,10 +28,14 @@ enum RecordType: UInt8 {
 final class RecordWriter {
     private let lock = NSLock()
 
-    func video(key: Bool, captureMs: Double, accessUnit: Data) {
-        var body = Data(capacity: 9 + accessUnit.count)
+    func video(key: Bool, captureMs: Double, view: FrameView, accessUnit: Data) {
+        var body = Data(capacity: 21 + accessUnit.count)
         body.append(key ? 1 : 0)
         withUnsafeBytes(of: captureMs.bitPattern.littleEndian) { body.append(contentsOf: $0) }
+        let cursor = view.cursor.map { [$0.x, $0.y] } ?? [CGFloat(FrameView.noCursor), CGFloat(FrameView.noCursor)]
+        for value in [view.crop.minX, view.crop.minY, view.crop.width, view.crop.height] + cursor {
+            withUnsafeBytes(of: UInt16(min(max(value.rounded(.down), 0), CGFloat(FrameView.noCursor))).littleEndian) { body.append(contentsOf: $0) }
+        }
         body.append(accessUnit)
         write(.video, body)
     }

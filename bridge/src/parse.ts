@@ -7,6 +7,8 @@ import {
   MAX_PAN,
   SKYDIVE_STATES,
   COMMANDS as COMMAND_LIST,
+  FRAME_VIEW_BYTES,
+  VIEW,
   ZOOMS,
   type ClientMsg,
   type Command,
@@ -14,13 +16,14 @@ import {
 } from "../../shared/protocol.ts";
 
 export type HelperRecord =
-  | { type: "video"; key: boolean; captureMs: number; accessUnit: Uint8Array }
+  | { type: "video"; key: boolean; captureMs: number; view: Uint8Array; accessUnit: Uint8Array } // view: the frame view, as it travels
   | { type: "status"; status: HelperStatus }
   | { type: "log"; text: string };
 
 const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const RECORD_HEADER_BYTES = 5;
-const VIDEO_HEADER_BYTES = 9;
+const VIDEO_VIEW_AT = 9;
+const VIDEO_HEADER_BYTES = VIDEO_VIEW_AT + FRAME_VIEW_BYTES;
 const COMMANDS = new Set<string>(COMMAND_LIST);
 const text = new TextDecoder();
 
@@ -33,12 +36,17 @@ export function parseHelperStatus(json: string): HelperStatus {
     v.view.display >= 0 &&
     v.view.display < v.displayCount &&
     ZOOMS.includes(v.view.zoom) &&
+    Number.isInteger(v.displaySize?.width) &&
+    Number.isInteger(v.displaySize.height) &&
+    v.displaySize.width > 0 &&
+    v.displaySize.height > 0 &&
     typeof v.screenCapture === "boolean" &&
     typeof v.accessibility === "boolean" &&
     SKYDIVE_STATES.includes(v.skydive);
   if (!ok) throw new Error(`invalid helper status: ${json.slice(0, 200)}`);
   return {
     view: { display: v.view.display, zoom: v.view.zoom },
+    displaySize: { width: v.displaySize.width, height: v.displaySize.height },
     displayCount: v.displayCount,
     screenCapture: v.screenCapture,
     accessibility: v.accessibility,
@@ -51,7 +59,13 @@ function parseRecord(type: number, body: Buffer): HelperRecord {
     if (body.length <= VIDEO_HEADER_BYTES) throw new Error("video record too short");
     const key = body.readUInt8(0);
     if (key > 1) throw new Error(`invalid key flag ${key}`);
-    return { type: "video", key: key === 1, captureMs: body.readDoubleLE(1), accessUnit: body.subarray(VIDEO_HEADER_BYTES) };
+    return {
+      type: "video",
+      key: key === 1,
+      captureMs: body.readDoubleLE(1),
+      view: body.subarray(VIDEO_VIEW_AT, VIDEO_HEADER_BYTES),
+      accessUnit: body.subarray(VIDEO_HEADER_BYTES),
+    };
   }
   if (type === HELPER_STATUS) return { type: "status", status: parseHelperStatus(text.decode(body)) };
   if (type === HELPER_LOG) return { type: "log", text: text.decode(body) };
@@ -88,6 +102,9 @@ export function parseClientMsg(raw: string | Uint8Array): ClientMsg | null {
   if (v?.t === "pan" && Number.isFinite(v.dx) && Number.isFinite(v.dy)) {
     const limit = (n: number) => Math.min(Math.max(n, -MAX_PAN), MAX_PAN);
     return { t: "pan", dx: limit(v.dx), dy: limit(v.dy) };
+  }
+  if (v?.t === "zoom" && Number.isFinite(v.by) && v.by > 0) {
+    return { t: "zoom", by: Math.min(Math.max(v.by, 1 / VIEW.maxZoomBy), VIEW.maxZoomBy) };
   }
   if (v?.t === "talk" && typeof v.on === "boolean") return { t: "talk", on: v.on };
   if (v?.t === "ping" && Number.isFinite(v.id)) return { t: "ping", id: v.id };

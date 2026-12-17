@@ -2,8 +2,11 @@
 
 export type Zoom = "wide" | "normal" | "close";
 export const ZOOMS: Zoom[] = ["wide", "normal", "close"];
-// wide: whole display letterboxed. normal: 600x600 points. close: 300x300 points.
-// normal and close follow the cursor: the crop moves only when the cursor nears its edge.
+// The view is a crop of one display: the square of some side around some point, cut to the display. The side runs
+// from VIEW.minSide points to the display's longer edge, where the crop is the whole display, letterboxed.
+// The names are coarse labels of it. wide: the whole display. close: a side of 300 points or less. normal: between.
+// A crop follows the cursor: it moves only when the cursor nears its edge.
+export const VIEW = { minSide: 150, step: Math.SQRT2, maxZoomBy: 4 };
 
 export type View = { display: number; zoom: Zoom };
 
@@ -14,6 +17,7 @@ export type SkydiveAction = "voice.start" | "voice.end" | "stop";
 
 export type HelperStatus = {
   view: View;
+  displaySize: { width: number; height: number }; // points of the display in view. Crops are inside it
   displayCount: number;
   screenCapture: boolean;
   accessibility: boolean;
@@ -49,6 +53,7 @@ export type ClientMsg =
   | { t: "hello"; h264: boolean }
   | { t: "cmd"; name: Command }
   | { t: "pan"; dx: number; dy: number }
+  | { t: "zoom"; by: number } // closer by this factor, farther below one. zoom.in is by VIEW.step
   | { t: "talk"; on: boolean }
   | { t: "ping"; id: number };
 
@@ -59,15 +64,20 @@ export type ServerMsg =
   | { t: "pong"; id: number; serverNow: number };
 
 // Bridge to glasses, binary WebSocket message, little endian:
-//   u8 kind (1 = H.264 delta, 2 = H.264 key) | f64 captureMs (bridge wall clock) | u32 seq | Annex B access unit
-export const FRAME_HEADER_BYTES = 13;
+//   u8 kind (1 = H.264 delta, 2 = H.264 key) | f64 captureMs (bridge wall clock) | u32 seq | frame view | Annex B access unit
+// The frame view says what the picture shows, so the glasses can move it themselves before the next one arrives:
+//   u16 x | u16 y | u16 width | u16 height (the crop, in points of the display) | u16 x | u16 y (the cursor, or NO_CURSOR twice)
+export const FRAME_VIEW_BYTES = 12;
+export const FRAME_VIEW_AT = 13;
+export const FRAME_HEADER_BYTES = FRAME_VIEW_AT + FRAME_VIEW_BYTES;
+export const NO_CURSOR = 0xffff;
 export const FRAME_DELTA = 1;
 export const FRAME_KEY = 2;
 export const VIDEO = { width: 600, height: 600, fps: 30, codec: "avc1.42E01F", bitrate: 350_000 };
 
 // Helper stdout, a stream of records, little endian:
 //   u32 bodyLength | u8 type | body
-//   type 1, video: u8 key (0 or 1) | f64 captureMs (wall clock, ms since epoch) | Annex B access unit with SPS and PPS before each key frame
+//   type 1, video: u8 key (0 or 1) | f64 captureMs (wall clock, ms since epoch) | frame view | Annex B access unit with SPS and PPS before each key frame
 //   type 2, status: UTF-8 JSON HelperStatus, sent at start and after every change
 //   type 3, log: UTF-8 text
 export const HELPER_VIDEO = 1;
@@ -80,7 +90,8 @@ export const HELPER_LOG = 3;
 export type HelperCommand =
   | { step: ViewStep }
   | { view: View } // absolute, for tools that need one exact view
-  | { pan: { dx: number; dy: number } } // fractions of the view. Ignored at the widest zoom
+  | { pan: { dx: number; dy: number } } // fractions of the view
+  | { zoom: number } // closer by this factor, around the cursor when it is in view, else around the center
   | { keyframe: true }
   | { bitrate: number }
   | { skydive: SkydiveAction }; // pressed in Skydive's Session menu. Needs Accessibility permission. Safe to repeat.

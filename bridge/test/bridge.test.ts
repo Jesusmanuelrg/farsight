@@ -2,84 +2,12 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FRAME_DELTA, FRAME_HEADER_BYTES, FRAME_KEY, HELPER_EXIT_BUSY, type ClientMsg, type ServerMsg } from "../../shared/protocol.ts";
+import { FRAME_DELTA, FRAME_KEY, HELPER_EXIT_BUSY } from "../../shared/protocol.ts";
 import { NO_VIRTUAL_MIC, startBridge, STOP_NEEDS_ACCESSIBILITY, VOICE_FAILED, type BridgeOptions } from "../src/bridge.ts";
+import { KEY, TestClient } from "./client.ts";
 
-const KEY = "test-key";
 const FAKE_HELPER = join(import.meta.dir, "..", "dev", "fake-helper.ts");
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-type Frame = { kind: number; captureMs: number; seq: number; bytes: number };
-type Received = ServerMsg | ({ t: "frame" } & Frame);
-
-class TestClient {
-  private inbox: Received[] = [];
-  private wake: (() => void) | null = null;
-  private constructor(private ws: WebSocket) {
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = (event) => {
-      if (typeof event.data === "string") {
-        this.inbox.push(JSON.parse(event.data));
-      } else {
-        const view = new DataView(event.data);
-        this.inbox.push({
-          t: "frame",
-          kind: view.getUint8(0),
-          captureMs: view.getFloat64(1, true),
-          seq: view.getUint32(9, true),
-          bytes: event.data.byteLength - FRAME_HEADER_BYTES,
-        });
-      }
-      this.wake?.();
-    };
-  }
-
-  static connect(port: number) {
-    return new Promise<TestClient>((resolve, reject) => {
-      const ws = new WebSocket(`ws://localhost:${port}/ws?k=${KEY}`);
-      const client = new TestClient(ws);
-      ws.onopen = () => resolve(client);
-      ws.onerror = () => reject(new Error("WebSocket failed"));
-    });
-  }
-
-  send(msg: ClientMsg) {
-    this.ws.send(JSON.stringify(msg));
-  }
-
-  sendRaw(text: string) {
-    this.ws.send(text);
-  }
-
-  sendBytes(bytes: Uint8Array) {
-    this.ws.send(bytes);
-  }
-
-  // Next message of the given type, in arrival order. Other types before it are dropped.
-  async next<T extends Received["t"]>(t: T, timeoutMs = 5000): Promise<Extract<Received, { t: T }>> {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      while (this.inbox.length) {
-        const msg = this.inbox.shift()!;
-        if (msg.t === t) return msg as Extract<Received, { t: T }>;
-      }
-      const left = deadline - Date.now();
-      if (left <= 0) throw new Error(`no ${t} message within ${timeoutMs} ms`);
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, left);
-        this.wake = () => (clearTimeout(timer), resolve());
-      });
-    }
-  }
-
-  peekAll() {
-    return [...this.inbox];
-  }
-
-  close() {
-    this.ws.close();
-  }
-}
 
 // What the operating system says: the fake helper processes this test process has started.
 // Not spawnSync: with it, the bridge under test stopped receiving helper output in about one run in four.

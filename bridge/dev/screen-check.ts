@@ -4,7 +4,8 @@
 // Usage: bun bridge/dev/screen-check.ts [name]   The numbers are also written to mac-helper/check/out/screen-<name>.json
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FRAME_HEADER_BYTES, FRAME_KEY, VIDEO, type ClientMsg, type HelperStatus } from "../../shared/protocol.ts";
+import { FRAME_HEADER_BYTES, FRAME_KEY, VIDEO, VIEW, type ClientMsg, type HelperStatus } from "../../shared/protocol.ts";
+import { frameView, panned, sameCrop, zoomed, type Crop, type Point } from "../../shared/view.ts";
 import { startBridge } from "../src/bridge.ts";
 
 const name = process.argv[2] ?? "run";
@@ -13,7 +14,7 @@ const key = "screen-check";
 const MOTION_S = 6;
 const STILL_MS = 300;
 
-type Frame = { at: number; key: boolean; bytes: number; ageMs: number };
+type Frame = { at: number; key: boolean; bytes: number; ageMs: number; crop: Crop; cursor: Point | null };
 const frames: Frame[] = [];
 const statuses: HelperStatus[] = [];
 const failures: string[] = [];
@@ -44,6 +45,7 @@ ws.onmessage = (event) => {
     key: view.getUint8(0) === FRAME_KEY,
     bytes: event.data.byteLength - FRAME_HEADER_BYTES,
     ageMs: at - view.getFloat64(1, true),
+    ...frameView(view),
   });
 };
 
@@ -95,30 +97,44 @@ console.log(`  capture to client on this Mac: ${show(age, "ms", 1)}`);
 console.log(`  delta frames: ${show(deltaBytes, "bytes")}, first key frame ${firstKeyBytes} bytes`);
 if (fps < 25) failures.push(`${fps.toFixed(1)} fps with a moving picture`);
 
-// A change of view on a still screen: the time from the message to the first frame of the new view.
-// A zoom is answered with a key frame. A pan is not, so its frame is the first one after it, on a screen that was still.
-type Trial = { what: string; ms: number; still: boolean; key: boolean; bytes: number };
+// A change of view on a still screen: the time from the message to the first frame that shows another crop.
+// `predict` is what the glasses do with the frame they hold. The Mac should land on the same crop.
+type Trial = { what: string; ms: number; still: boolean; key: boolean; bytes: number; asPredicted: boolean };
 const trials: Trial[] = [];
-async function change(what: string, msg: ClientMsg, shows: (frame: Frame) => boolean) {
+const display = statuses.at(-1)!.displaySize;
+async function change(what: string, msg: ClientMsg, predict: (held: Frame) => Crop) {
   const stillBy = performance.now() + 6000;
   while (performance.now() < stillBy && wallClock() - frames.at(-1)!.at <= STILL_MS) await sleep(5);
   const still = wallClock() - frames.at(-1)!.at > STILL_MS;
+  const held = frames.at(-1)!;
+  const predicted = predict(held);
   const from = frames.length;
   const sentAt = wallClock();
   send(msg);
-  if (!(await until(`a frame after ${what}`, () => frames.slice(from).some(shows), 3000))) return;
-  const frame = frames.slice(from).find(shows)!;
-  trials.push({ what, ms: frame.at - sentAt, still, key: frame.key, bytes: frame.bytes });
+  const moved = (frame: Frame) => !sameCrop(frame.crop, held.crop);
+  if (!(await until(`a frame after ${what}`, () => frames.slice(from).some(moved), 3000))) return;
+  const frame = frames.slice(from).find(moved)!;
+  trials.push({ what, ms: frame.at - sentAt, still, key: frame.key, bytes: frame.bytes, asPredicted: sameCrop(frame.crop, predicted) });
   await sleep(250);
 }
-const isKey = (frame: Frame) => frame.key;
-const any = () => true;
-await change("zoom", { t: "cmd", name: "zoom.in" }, isKey);
-for (const dx of [0.2, -0.2, 0.2, -0.2, 0.2, -0.2]) await change("pan", { t: "pan", dx, dy: 0 }, any);
-await change("zoom", { t: "cmd", name: "zoom.in" }, isKey);
-for (const dy of [0.2, -0.2, 0.2, -0.2]) await change("pan", { t: "pan", dx: 0, dy }, any);
-await change("zoom", { t: "cmd", name: "zoom.out" }, isKey);
-await change("zoom", { t: "cmd", name: "zoom.out" }, isKey);
+const step = (name: "zoom.in" | "zoom.out") =>
+  change("zoom", { t: "cmd", name }, (held) => zoomed(held.crop, display, held.cursor, name === "zoom.in" ? VIEW.step : 1 / VIEW.step));
+// Away from the edge the crop touches, so that every pan moves it.
+async function pan(axis: "dx" | "dy", times: number) {
+  for (let i = 0; i < times; i++) {
+    const held = frames.at(-1)!.crop;
+    const room = axis === "dx" ? display.width - held.x - held.width : display.height - held.y - held.height;
+    const by = { dx: 0, dy: 0, [axis]: room > 0 ? 0.2 : -0.2 };
+    await change("pan", { t: "pan", ...by }, (frame) => panned(frame.crop, display, by.dx, by.dy));
+  }
+}
+await step("zoom.in");
+await pan("dx", 6);
+await step("zoom.in");
+await pan("dy", 4);
+await change("zoom", { t: "zoom", by: 1.1 }, (held) => zoomed(held.crop, display, held.cursor, 1.1));
+await step("zoom.out");
+await step("zoom.out");
 
 const summary: Record<string, unknown> = { name, fps, kbps, ageMs: age, deltaBytes, firstKeyBytes };
 for (const what of ["zoom", "pan"]) {
@@ -128,7 +144,10 @@ for (const what of ["zoom", "pan"]) {
   console.log(`${what} to its first frame, still screen: ${show(ms, "ms")}. ${keys.length} of ${mine.length} came as a key frame${keys.length ? `, ${show(spread(keys.map((t) => t.bytes)), "bytes")}` : ""}`);
   const moved = mine.filter((t) => !t.still).length;
   if (moved) console.log(`  ${moved} more ${what} trials left out: the screen was not still`);
-  summary[what] = { ms, keyFrames: keys.length, of: mine.length, keyBytes: spread(keys.map((t) => t.bytes)) };
+  const predicted = mine.filter((t) => t.asPredicted).length;
+  console.log(`  ${predicted} of ${mine.length} landed on the crop the glasses predict`);
+  if (predicted < mine.length) failures.push(`${mine.length - predicted} ${what} changes landed elsewhere than predicted. Was the cursor moving?`);
+  summary[what] = { ms, keyFrames: keys.length, of: mine.length, keyBytes: spread(keys.map((t) => t.bytes)), bytes: spread(mine.map((t) => t.bytes)), predicted };
 }
 
 ws.close();

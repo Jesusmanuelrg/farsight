@@ -5,6 +5,7 @@ import {
   FRAME_DELTA,
   FRAME_HEADER_BYTES,
   FRAME_KEY,
+  FRAME_VIEW_AT,
   HELPER_EXIT_BUSY,
   TALK,
   VIDEO,
@@ -17,11 +18,13 @@ import { createRecordParser, parseClientMsg, type HelperRecord } from "./parse.t
 
 const APP_DIR = join(import.meta.dir, "..", "..");
 const GLASSES_DIR = join(APP_DIR, "glasses");
-const PROTOCOL_TS = join(APP_DIR, "shared", "protocol.ts");
+// Served to the page with the types stripped.
+const SHARED: Record<string, string> = { "/protocol.js": "protocol.ts", "/view.js": "view.ts" };
 const STATIC: Record<string, string> = {
   "/": "index.html",
   "/style.css": "style.css",
   "/app.js": "app.js",
+  "/screen.js": "screen.js",
   "/gestures": "gestures.html", // shows which input events the glasses deliver
 };
 
@@ -110,6 +113,7 @@ export function startBridge(options: BridgeOptions) {
     frame.writeUInt8(record.key ? FRAME_KEY : FRAME_DELTA, 0);
     frame.writeDoubleLE(record.captureMs, 1);
     frame.writeUInt32LE(seq, 9);
+    frame.set(record.view, FRAME_VIEW_AT);
     frame.set(record.accessUnit, FRAME_HEADER_BYTES);
     seq = (seq + 1) >>> 0;
 
@@ -297,13 +301,18 @@ export function startBridge(options: BridgeOptions) {
     return want.length === got.length && timingSafeEqual(want, got);
   }
 
-  let protocolJs: string | null = null;
+  const sharedJs = new Map<string, string>();
   async function serveStatic(pathname: string) {
     // The page address carries the access key, so it must never leave in a Referer header.
     const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
-    if (pathname === "/protocol.js") {
-      protocolJs ??= new Bun.Transpiler({ loader: "ts" }).transformSync(await Bun.file(PROTOCOL_TS).text());
-      return new Response(protocolJs, { headers: { ...headers, "content-type": "text/javascript; charset=utf-8" } });
+    const shared = SHARED[pathname];
+    if (shared) {
+      if (!sharedJs.has(pathname)) {
+        const source = await Bun.file(join(APP_DIR, "shared", shared)).text();
+        // The page imports its neighbours as .js.
+        sharedJs.set(pathname, new Bun.Transpiler({ loader: "ts" }).transformSync(source).replaceAll('.ts"', '.js"'));
+      }
+      return new Response(sharedJs.get(pathname), { headers: { ...headers, "content-type": "text/javascript; charset=utf-8" } });
     }
     const name = STATIC[pathname];
     if (!name) return new Response("not found", { status: 404 });
@@ -347,6 +356,9 @@ export function startBridge(options: BridgeOptions) {
             break;
           case "pan":
             tellHelper({ pan: { dx: msg.dx, dy: msg.dy } });
+            break;
+          case "zoom":
+            tellHelper({ zoom: msg.by });
             break;
           case "talk":
             if (msg.on) startTalk(ws);

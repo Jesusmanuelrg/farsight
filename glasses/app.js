@@ -1,5 +1,6 @@
 // Constants come from app/shared/protocol.ts. The bridge serves it as /protocol.js, with the types stripped.
-import { DOUBLE_PINCH_MS, FRAME_HEADER_BYTES, FRAME_KEY, KEYMAP, PINCH_KEY, TALK, TAP_MS, VIDEO, ZOOMS } from "./protocol.js";
+import { DOUBLE_PINCH_MS, KEYMAP, PINCH_KEY, TALK, TAP_MS } from "./protocol.js";
+import { createScreen, h264Supported } from "./screen.js";
 
 const STRIP_VISIBLE_MS = 2000;
 const NOTICE_VISIBLE_MS = 3000;
@@ -9,7 +10,6 @@ const SILENCE_LIMIT_MS = 6000;
 const RETRY_MIN_MS = 500;
 const RETRY_MAX_MS = 8000;
 const CLOCK_SAMPLES = 8;
-const DECODE_QUEUE_LIMIT = VIDEO.fps;
 
 const ACK_LABEL = {
   "display.prev": "‹ Display",
@@ -20,15 +20,10 @@ const ACK_LABEL = {
 };
 
 const $ = (id) => document.getElementById(id);
-const canvas = $("screen");
-const ctx = canvas.getContext("2d");
 const line = $("line");
 const ack = $("ack");
 const strip = $("strip");
 const now = () => performance.timeOrigin + performance.now();
-
-canvas.width = VIDEO.width;
-canvas.height = VIDEO.height;
 
 // The top line shows one thing: a pinned message (connection state) wins over a timed notice.
 let pinned = null;
@@ -67,9 +62,8 @@ let ackTimer = 0;
 // A step the Mac will ignore gets its own label, so it does not look like a missed gesture.
 function ackLabel(command) {
   if (!lastStatus) return ACK_LABEL[command];
-  const { zoom } = lastStatus.view;
-  if (command === "zoom.in" && zoom === ZOOMS[ZOOMS.length - 1]) return "Closest zoom";
-  if (command === "zoom.out" && zoom === ZOOMS[0]) return "Widest zoom";
+  const end = screen.zoomEnd(command);
+  if (end) return end === "closest" ? "Closest zoom" : "Widest zoom";
   if (command.startsWith("display.") && lastStatus.displayCount < 2) return "One display";
   return ACK_LABEL[command];
 }
@@ -102,7 +96,9 @@ let paints = [];
 function recordPaint(captureMs) {
   const t = now();
   const offset = clockOffset();
-  paints.push({ t, latency: offset === undefined ? null : t + offset - captureMs });
+  const latency = offset === undefined ? null : t + offset - captureMs;
+  paints.push({ t, latency });
+  return latency;
 }
 function renderStats() {
   const cutoff = now() - 1000;
@@ -124,75 +120,29 @@ function renderStatus(status) {
   if (!status.screenCapture) pin("Grant Screen Recording to the Mac helper", "error");
   else if (pinned?.text.startsWith("Grant Screen Recording")) pin(null);
   lastStatus = status;
+  screen.onDisplay(status.displaySize);
 }
-
-// Frames given to the decoder and frames it gave back. A decoder that holds frames shows as a lasting gap.
-let decoded = 0;
-let painted = 0;
-let reportedGap = null;
-setInterval(() => {
-  const gap = decoded - painted;
-  if (gap === reportedGap || !decoded) return;
-  reportedGap = gap;
-  fetch(`/gesture-log${location.search}`, { method: "POST", body: `decoder gap ${gap} (decoded ${decoded}, painted ${painted})`, keepalive: true }).catch(() => {});
-}, 1000);
 
 let ws = null;
-let decoder = null;
-let waitingForKey = true;
 let canDecode = false;
-const captureMsBySeq = new Map();
-
-function resetDecoder() {
-  if (decoder && decoder.state !== "closed") decoder.close();
-  waitingForKey = true;
-  captureMsBySeq.clear();
-  const mine = new VideoDecoder({
-    output(frame) {
-      if (decoder === mine) {
-        if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
-          canvas.width = frame.displayWidth;
-          canvas.height = frame.displayHeight;
-        }
-        ctx.drawImage(frame, 0, 0);
-        painted++;
-        recordPaint(captureMsBySeq.get(frame.timestamp));
-        captureMsBySeq.delete(frame.timestamp);
-      }
-      frame.close();
-    },
-    error() {
-      if (decoder === mine) restartVideo();
-    },
-  });
-  mine.configure({ codec: VIDEO.codec, optimizeForLatency: true });
-  decoder = mine;
-}
 
 // A fresh hello makes the bridge send a key frame first.
 function restartVideo() {
-  resetDecoder();
+  screen.reset();
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "hello", h264: true }));
 }
+const report = (line) => fetch(`/gesture-log${location.search}`, { method: "POST", body: line, keepalive: true }).catch(() => {});
+const screen = createScreen($("screen"), { painted: recordPaint, broken: restartVideo, send: sendJson, report });
 
-function onFrame(data) {
-  if (!canDecode) return;
-  const view = new DataView(data);
-  const kind = view.getUint8(0);
-  if (waitingForKey && kind !== FRAME_KEY) return;
-  if (decoder.decodeQueueSize > DECODE_QUEUE_LIMIT) return restartVideo();
-  waitingForKey = false;
-  const seq = view.getUint32(9, true);
-  decoded++;
-  captureMsBySeq.set(seq, view.getFloat64(1, true));
-  decoder.decode(
-    new EncodedVideoChunk({
-      type: kind === FRAME_KEY ? "key" : "delta",
-      timestamp: seq,
-      data: new Uint8Array(data, FRAME_HEADER_BYTES),
-    }),
-  );
-}
+// Frames given to the decoder and frames it gave back. A decoder that holds frames shows as a lasting gap.
+let reportedGap = null;
+setInterval(() => {
+  const { decoded, painted } = screen.counts;
+  const gap = decoded - painted;
+  if (gap === reportedGap || !decoded) return;
+  reportedGap = gap;
+  report(`decoder gap ${gap} (decoded ${decoded}, painted ${painted})`);
+}, 1000);
 
 let retryMs = RETRY_MIN_MS;
 let lastMessageAt = 0;
@@ -206,7 +156,7 @@ function connect() {
     lastMessageAt = now();
     clockSamples = [];
     pingSentAt.clear();
-    if (canDecode) resetDecoder();
+    if (canDecode) screen.reset();
     socket.send(JSON.stringify({ t: "hello", h264: canDecode }));
     sendPing();
     if (canDecode) pin(null);
@@ -214,7 +164,7 @@ function connect() {
   };
   socket.onmessage = (event) => {
     lastMessageAt = now();
-    if (typeof event.data !== "string") return onFrame(event.data);
+    if (typeof event.data !== "string") return canDecode ? screen.frame(event.data) : undefined;
     const msg = JSON.parse(event.data);
     if (msg.t === "status") renderStatus(msg);
     else if (msg.t === "notice") showNotice(msg.text, msg.level);
@@ -318,7 +268,9 @@ let panFrame = 0;
 function sendPan() {
   panFrame = 0;
   if (!press || (!press.dx && !press.dy)) return;
-  sendJson({ t: "pan", dx: press.dx / innerWidth, dy: press.dy / innerHeight });
+  const pan = { dx: press.dx / innerWidth, dy: press.dy / innerHeight };
+  sendJson({ t: "pan", ...pan });
+  screen.pan(pan.dx, pan.dy);
   press.dx = press.dy = 0;
 }
 addEventListener("pointerdown", () => {
@@ -359,16 +311,9 @@ addEventListener("keydown", (event) => {
   if (!command) return void setTimeout(() => pointerSeen || onPinch(), POINTER_WAIT_MS);
   showAck(command);
   sendJson({ t: "cmd", name: command });
+  screen.step(command);
 });
 
-async function h264Supported() {
-  if (typeof VideoDecoder === "undefined") return false;
-  try {
-    return (await VideoDecoder.isConfigSupported({ codec: VIDEO.codec, optimizeForLatency: true })).supported === true;
-  } catch {
-    return false;
-  }
-}
 
 canDecode = await h264Supported();
 if (!canDecode) pin("This browser cannot decode the stream", "error");

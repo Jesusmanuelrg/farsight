@@ -5,9 +5,9 @@ import VideoToolbox
 /// H.264 encoder that emits one Annex B access unit per frame, SPS and PPS before each key frame.
 final class Encoder {
     private var session: VTCompressionSession?
-    private let emit: (_ key: Bool, _ captureMs: Double, _ accessUnit: Data) -> Void
+    private let emit: (_ key: Bool, _ captureMs: Double, _ view: FrameView, _ accessUnit: Data) -> Void
 
-    init?(bitrate: Int, emit: @escaping (Bool, Double, Data) -> Void) {
+    init?(bitrate: Int, emit: @escaping (Bool, Double, FrameView, Data) -> Void) {
         self.emit = emit
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
@@ -46,7 +46,7 @@ final class Encoder {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limit)
     }
 
-    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, captureMs: Double, forceKey: Bool) -> OSStatus {
+    func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, captureMs: Double, view: FrameView, forceKey: Bool) -> OSStatus {
         guard let session else { return kVTInvalidSessionErr }
         let frameProperties = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let emit = self.emit
@@ -55,7 +55,7 @@ final class Encoder {
             frameProperties: frameProperties, infoFlagsOut: nil
         ) { status, _, sample in
             guard status == noErr, let sample, let unit = Encoder.annexB(sample) else { return }
-            emit(unit.key, captureMs, unit.data)
+            emit(unit.key, captureMs, view, unit.data)
         }
     }
 

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 enum ViewStep: String {
@@ -10,7 +11,8 @@ enum ViewStep: String {
 /// One line of stdin. HelperCommand in protocol.ts.
 enum Command {
     case step(ViewStep)
-    case view(display: Int, zoom: Zoom)
+    case view(display: Int, side: CGFloat)
+    case zoom(by: Double)
     case pan(dx: Double, dy: Double)
     case keyframe
     case bitrate(Int)
@@ -21,8 +23,10 @@ enum Command {
         if let step = (object["step"] as? String).flatMap(ViewStep.init(rawValue:)) {
             self = .step(step)
         } else if let view = object["view"] as? [String: Any], let display = view["display"] as? Int,
-                  let zoom = (view["zoom"] as? String).flatMap(Zoom.init(rawValue:)) {
-            self = .view(display: display, zoom: zoom)
+                  let side = (view["zoom"] as? String).flatMap(ViewState.side(named:)) {
+            self = .view(display: display, side: side)
+        } else if let factor = (object["zoom"] as? NSNumber)?.doubleValue, factor > 0 {
+            self = .zoom(by: factor)
         } else if let pan = object["pan"] as? [String: Any],
                   let dx = (pan["dx"] as? NSNumber)?.doubleValue, let dy = (pan["dy"] as? NSNumber)?.doubleValue {
             self = .pan(dx: dx, dy: dy)
@@ -45,7 +49,13 @@ struct Status: Encodable, Equatable {
         let zoom: String
     }
 
+    struct Size: Encodable, Equatable {
+        let width: Int
+        let height: Int
+    }
+
     let view: View
+    let displaySize: Size
     let displayCount: Int
     let screenCapture: Bool
     let accessibility: Bool
