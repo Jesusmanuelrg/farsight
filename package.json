@@ -1,0 +1,16 @@
+{
+  "name": "farsight",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun bridge/src/main.ts",
+    "dev": "HELPER=bridge/dev/fake-helper.ts bun bridge/src/main.ts",
+    "build": "swift build -c release --package-path mac-helper",
+    "test": "bun test bridge",
+    "typecheck": "tsc"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.9.0"
+  }
+}

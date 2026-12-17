@@ -1,0 +1,109 @@
+/* Additive display: black is transparent, so black panels cut the picture out and text stays readable. */
+:root {
+  --bright: #fff;
+  --accent: #6f6;
+  --error: #ff7a6b;
+  --unit: min(1vw, 1vh);
+}
+
+/* The glasses read this once at load. It turns on pinch-and-drag, delivered as pointer events. */
+body {
+  touch-action: none;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #000;
+  color: var(--bright);
+  font: 600 calc(var(--unit) * 4) / 1.25 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: none;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+#screen {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+#line,
+#strip {
+  position: fixed;
+  left: 0;
+  right: 0;
+  background: #000;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#line {
+  top: 0;
+  padding: calc(var(--unit) * 1.5) calc(var(--unit) * 3);
+  text-align: center;
+}
+
+#line.error {
+  color: var(--error);
+}
+
+#strip {
+  bottom: 0;
+  display: flex;
+  justify-content: space-between;
+  gap: calc(var(--unit) * 3);
+  padding: calc(var(--unit) * 1) calc(var(--unit) * 3);
+  font-size: calc(var(--unit) * 3.4);
+  color: var(--accent);
+}
+
+/* Appears at once, fades out slowly. */
+#strip.faded {
+  opacity: 0;
+  transition: opacity 300ms;
+}
+
+#ack {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  padding: calc(var(--unit) * 2) calc(var(--unit) * 5);
+  border: calc(var(--unit) * 0.6) solid var(--accent);
+  border-radius: calc(var(--unit) * 3);
+  background: #000;
+  color: var(--accent);
+  font-size: calc(var(--unit) * 7);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #strip.faded {
+    transition: none;
+  }
+}
+
+/* Shown while the Mac is playing the wearer's voice. */
+#talk {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--unit) * 10);
+  transform: translateX(-50%);
+  padding: calc(var(--unit) * 1.5) calc(var(--unit) * 5);
+  border-radius: calc(var(--unit) * 5);
+  background: #000;
+  color: #f55;
+  border: calc(var(--unit) * 0.6) solid #f55;
+  font-size: calc(var(--unit) * 5);
+}

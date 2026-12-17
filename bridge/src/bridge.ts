@@ -1,0 +1,391 @@
+import { timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
+import type { Server, ServerWebSocket, Subprocess } from "bun";
+import {
+  FRAME_DELTA,
+  FRAME_HEADER_BYTES,
+  FRAME_KEY,
+  HELPER_EXIT_BUSY,
+  TALK,
+  VIDEO,
+  type Command,
+  type HelperCommand,
+  type HelperStatus,
+  type ServerMsg,
+} from "../../shared/protocol.ts";
+import { createRecordParser, parseClientMsg, type HelperRecord } from "./parse.ts";
+
+const APP_DIR = join(import.meta.dir, "..", "..");
+const GLASSES_DIR = join(APP_DIR, "glasses");
+const PROTOCOL_TS = join(APP_DIR, "shared", "protocol.ts");
+const STATIC: Record<string, string> = {
+  "/": "index.html",
+  "/style.css": "style.css",
+  "/app.js": "app.js",
+  "/gestures": "gestures.html", // shows which input events the glasses deliver
+};
+
+const KEY_REQUEST_GAP_MS = 500;
+const BACKOFF_MIN_MS = 250;
+const BACKOFF_MAX_MS = 5000;
+const STABLE_RUN_MS = 5000;
+const GRACE_MS = 3000;
+
+export const STOP_NEEDS_ACCESSIBILITY = "Grant Accessibility to stop Skydive from here";
+export const NO_VIRTUAL_MIC = "No virtual microphone on the Mac";
+export const VOICE_FAILED = "The Mac could not play your voice";
+export const HELPER_BUSY = "Another Mac helper is already capturing this Mac. Stop it, then reconnect";
+
+export type BridgeOptions = {
+  port: number;
+  // Interface to listen on. Default: this Mac only, which is all a tunnel needs.
+  hostname?: string;
+  helper: string;
+  helperEnv?: Record<string, string>;
+  // A socket must carry it as ?k=. The socket is the only way to see the screen or send a command.
+  accessKey: string;
+  // Command that plays one talk, a WebM/Opus stream on its stdin, into the virtual microphone. Unset: no voice.
+  player?: string[];
+  // A client with more than this queued is behind by about one second of video.
+  slowClientBytes?: number;
+  // The player gets this long after the last chunk to play out what it has queued before its input closes.
+  playerDrainMs?: number;
+  // How long the helper keeps running after the last client left, so a reconnect does not restart capture.
+  helperGraceMs?: number;
+  log?: (line: string) => void;
+};
+
+type Client = { id: number; h264: boolean; saidHello: boolean; needsKey: boolean };
+type Socket = ServerWebSocket<Client>;
+type Proc = Subprocess<"pipe", "pipe", "inherit">;
+
+// The helper lifecycle. This is the only record of whether a helper exists and why.
+// The helper runs only while a client that said hello is connected, plus the grace period.
+type HelperState =
+  | { at: "stopped" }
+  | { at: "running"; proc: Proc; startedAt: number; status: HelperStatus | null } // status null: still starting
+  | { at: "grace"; proc: Proc; startedAt: number; status: HelperStatus | null; timer: Timer } // nobody watches
+  | { at: "stopping"; proc: Proc } // killed. The next start waits for the exit, which frees the capture guard
+  | { at: "backoff"; timer: Timer } // died while watched, restart pending
+  | { at: "blocked" } // another helper captures this Mac. The next hello tries again
+  | { at: "closed" }; // the bridge was stopped
+
+const wallClock = () => performance.timeOrigin + performance.now();
+
+export function startBridge(options: BridgeOptions) {
+  const log = options.log ?? ((line: string) => console.log(line));
+  const slowClientBytes = options.slowClientBytes ?? VIDEO.bitrate / 8;
+  const graceMs = options.helperGraceMs ?? GRACE_MS;
+  const helperCmd = options.helper.endsWith(".ts") ? [process.execPath, options.helper] : [options.helper];
+  const clients = new Set<Socket>();
+
+  let helper: HelperState = { at: "stopped" };
+  let seq = 0;
+  let lastKeyRequestAt = 0;
+  let backoffMs = BACKOFF_MIN_MS;
+
+  const live = () => (helper.at === "running" || helper.at === "grace" ? helper : null);
+  const watched = () => [...clients].some((ws) => ws.data.saidHello);
+
+  const send = (ws: Socket, msg: ServerMsg) => void ws.send(JSON.stringify(msg));
+  const broadcast = (msg: ServerMsg) => {
+    const json = JSON.stringify(msg);
+    for (const ws of clients) if (ws.data.saidHello) ws.send(json);
+  };
+
+  function tellHelper(command: HelperCommand) {
+    const proc = live()?.proc;
+    if (!proc) return;
+    proc.stdin.write(JSON.stringify(command) + "\n");
+    proc.stdin.flush();
+  }
+
+  function requestKeyFrame() {
+    lastKeyRequestAt = performance.now();
+    tellHelper({ keyframe: true });
+  }
+
+  function relayVideo(record: Extract<HelperRecord, { type: "video" }>) {
+    const frame = Buffer.allocUnsafe(FRAME_HEADER_BYTES + record.accessUnit.length);
+    frame.writeUInt8(record.key ? FRAME_KEY : FRAME_DELTA, 0);
+    frame.writeDoubleLE(record.captureMs, 1);
+    frame.writeUInt32LE(seq, 9);
+    frame.set(record.accessUnit, FRAME_HEADER_BYTES);
+    seq = (seq + 1) >>> 0;
+
+    let someoneNeedsKey = false;
+    for (const ws of clients) {
+      const client = ws.data;
+      if (!client.saidHello || !client.h264) continue;
+      const queued = ws.getBufferedAmount();
+      if (!client.needsKey && queued > slowClientBytes) {
+        client.needsKey = true;
+        log(`client ${client.id} is slow, ${queued} bytes queued. Holding video until a key frame`);
+      }
+      if (client.needsKey) {
+        if (queued > slowClientBytes) continue;
+        if (!record.key) {
+          someoneNeedsKey = true;
+          continue;
+        }
+        client.needsKey = false;
+      }
+      ws.send(frame);
+    }
+    if (someoneNeedsKey && performance.now() - lastKeyRequestAt > KEY_REQUEST_GAP_MS) requestKeyFrame();
+  }
+
+  function onRecord(proc: Proc, record: HelperRecord) {
+    if (record.type === "video") return relayVideo(record);
+    if (record.type === "log") return log(`helper: ${record.text.trimEnd()}`);
+    const current = live();
+    if (current?.proc !== proc) return;
+    current.status = record.status;
+    broadcast({ t: "status", ...record.status });
+  }
+
+  function spawnHelper() {
+    const startedAt = performance.now();
+    let proc: Proc;
+    try {
+      proc = Bun.spawn(helperCmd, {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "inherit",
+        env: { ...process.env, ...options.helperEnv },
+      });
+    } catch (error) {
+      log(`cannot start helper ${options.helper}: ${error}`);
+      restartLater(startedAt);
+      return;
+    }
+    helper = { at: "running", proc, startedAt, status: null };
+    log(`helper started, pid ${proc.pid}`);
+    void (async () => {
+      const feed = createRecordParser((record) => onRecord(proc, record));
+      try {
+        for await (const chunk of proc.stdout) feed(chunk);
+      } catch (error) {
+        log(`helper stream is broken: ${error}`);
+        proc.kill();
+      }
+      helperExited(proc, await proc.exited);
+    })();
+  }
+
+  function restartLater(startedAt: number) {
+    broadcast({ t: "notice", level: "error", text: "Mac helper stopped. Restarting" });
+    backoffMs = performance.now() - startedAt > STABLE_RUN_MS ? BACKOFF_MIN_MS : Math.min(backoffMs * 2, BACKOFF_MAX_MS);
+    log(`restarting helper in ${backoffMs} ms`);
+    helper = { at: "backoff", timer: setTimeout(spawnHelper, backoffMs) };
+  }
+
+  function helperExited(proc: Proc, code: number) {
+    const was = helper;
+    if (!("proc" in was) || was.proc !== proc) return;
+    log(`helper exited with code ${code}`);
+    for (const ws of clients) ws.data.needsKey = true;
+    if (was.at === "stopping") {
+      helper = { at: "stopped" };
+      if (watched()) spawnHelper();
+    } else if (was.at === "grace") {
+      clearTimeout(was.timer);
+      helper = { at: "stopped" };
+    } else if (code === HELPER_EXIT_BUSY) {
+      helper = { at: "blocked" };
+      broadcast({ t: "notice", level: "error", text: HELPER_BUSY });
+    } else {
+      restartLater(was.startedAt);
+    }
+  }
+
+  // A client said hello.
+  function helperWanted() {
+    if (helper.at === "stopped" || helper.at === "blocked") {
+      spawnHelper();
+    } else if (helper.at === "grace") {
+      clearTimeout(helper.timer);
+      helper = { at: "running", proc: helper.proc, startedAt: helper.startedAt, status: helper.status };
+    }
+  }
+
+  // A client left.
+  function helperMaybeUnwanted() {
+    if (watched()) return;
+    if (helper.at === "running") {
+      const { proc } = helper;
+      const timer = setTimeout(() => {
+        log(`nobody has watched for ${graceMs} ms, stopping the helper`);
+        proc.kill();
+        helper = { at: "stopping", proc };
+      }, graceMs);
+      helper = { ...helper, at: "grace", timer };
+    } else if (helper.at === "backoff") {
+      clearTimeout(helper.timer);
+      helper = { at: "stopped" };
+    } else if (helper.at === "blocked") {
+      helper = { at: "stopped" };
+    }
+  }
+
+  function runCommand(ws: Socket, name: Command) {
+    log(`client ${ws.data.id} sent ${name}`);
+    const status = live()?.status;
+    if (!status) return send(ws, { t: "notice", level: "error", text: "Mac helper is not ready" });
+    if (name === "stop") {
+      if (!status.accessibility) return send(ws, { t: "notice", level: "error", text: STOP_NEEDS_ACCESSIBILITY });
+      tellHelper({ skydive: "stop" });
+      return send(ws, { t: "notice", level: "info", text: "Stop sent to Skydive" });
+    }
+    // The helper owns the view and answers every step with a status, also when nothing changed.
+    tellHelper({ step: name });
+  }
+
+  // The one talk in progress. There is one virtual microphone, so a new talk ends the previous one.
+  type Talk = { owner: Socket; proc: Subprocess<"pipe", "ignore", "inherit"> };
+  let talk: Talk | null = null;
+
+  function startTalk(ws: Socket) {
+    if (!options.player) return send(ws, { t: "notice", level: "error", text: NO_VIRTUAL_MIC });
+    endTalk();
+    let proc: Talk["proc"];
+    try {
+      proc = Bun.spawn(options.player, { stdin: "pipe", stdout: "ignore", stderr: "inherit" });
+    } catch (error) {
+      log(`cannot start the voice player: ${error}`);
+      return send(ws, { t: "notice", level: "error", text: VOICE_FAILED });
+    }
+    const mine: Talk = { owner: ws, proc };
+    talk = mine;
+    log(`client ${ws.data.id} started a talk`);
+    tellHelper({ skydive: "voice.start" });
+    send(ws, { t: "talk", on: true });
+    // The player ends by itself after the talk. Ending earlier means it could not play.
+    proc.exited.then((code) => {
+      if (talk !== mine) return;
+      talk = null;
+      log(`voice player exited with code ${code} during a talk`);
+      tellHelper({ skydive: "voice.end" });
+      send(ws, { t: "talk", on: false });
+      send(ws, { t: "notice", level: "error", text: VOICE_FAILED });
+    });
+  }
+
+  function endTalk() {
+    if (!talk) return;
+    const { owner, proc } = talk;
+    talk = null;
+    log(`client ${owner.data.id} ended a talk`);
+    send(owner, { t: "talk", on: false });
+    // Closing the input at once cuts the last words, and so would ending Skydive's voice session before they played.
+    setTimeout(async () => {
+      proc.stdin.end();
+      await proc.exited;
+      if (!talk) tellHelper({ skydive: "voice.end" });
+    }, options.playerDrainMs ?? 500);
+  }
+
+  function talkAudio(ws: Socket, chunk: Uint8Array) {
+    if (talk?.owner !== ws || chunk.byteLength > TALK.maxChunkBytes) return;
+    talk.proc.stdin.write(chunk);
+    talk.proc.stdin.flush();
+  }
+
+  function keyMatches(given: string | null) {
+    const want = Buffer.from(options.accessKey);
+    const got = Buffer.from(given ?? "");
+    return want.length === got.length && timingSafeEqual(want, got);
+  }
+
+  let protocolJs: string | null = null;
+  async function serveStatic(pathname: string) {
+    // The page address carries the access key, so it must never leave in a Referer header.
+    const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
+    if (pathname === "/protocol.js") {
+      protocolJs ??= new Bun.Transpiler({ loader: "ts" }).transformSync(await Bun.file(PROTOCOL_TS).text());
+      return new Response(protocolJs, { headers: { ...headers, "content-type": "text/javascript; charset=utf-8" } });
+    }
+    const name = STATIC[pathname];
+    if (!name) return new Response("not found", { status: 404 });
+    return new Response(Bun.file(join(GLASSES_DIR, name)), { headers });
+  }
+
+  let nextClientId = 1;
+  const server: Server<Client> = Bun.serve<Client, never>({
+    port: options.port,
+    hostname: options.hostname ?? "127.0.0.1",
+    fetch(req, srv) {
+      const { pathname, searchParams } = new URL(req.url);
+      const authorized = keyMatches(searchParams.get("k"));
+      if (pathname === "/gesture-log" && req.method === "POST") {
+        if (!authorized) return new Response("wrong key", { status: 403 });
+        return req.text().then((text) => {
+          for (const line of text.slice(0, 4000).split("\n")) log(`gesture: ${line}`);
+          return new Response("ok");
+        });
+      }
+      if (pathname !== "/ws") return serveStatic(pathname);
+      if (!authorized) return new Response("wrong key", { status: 403 });
+      const data: Client = { id: nextClientId++, h264: false, saidHello: false, needsKey: true };
+      return srv.upgrade(req, { data }) ? undefined : new Response("expected a WebSocket", { status: 400 });
+    },
+    websocket: {
+      open(ws) {
+        clients.add(ws);
+        log(`client ${ws.data.id} connected`);
+      },
+      message(ws, raw) {
+        if (typeof raw !== "string") return talkAudio(ws, raw);
+        const msg = parseClientMsg(raw);
+        if (!msg) return log(`client ${ws.data.id} sent an invalid message`);
+        switch (msg.t) {
+          case "ping":
+            send(ws, { t: "pong", id: msg.id, serverNow: wallClock() });
+            break;
+          case "cmd":
+            runCommand(ws, msg.name);
+            break;
+          case "pan":
+            tellHelper({ pan: { dx: msg.dx, dy: msg.dy } });
+            break;
+          case "talk":
+            if (msg.on) startTalk(ws);
+            else if (talk?.owner === ws) endTalk();
+            break;
+          case "hello": {
+            ws.data.saidHello = true;
+            ws.data.h264 = msg.h264;
+            ws.data.needsKey = true;
+            helperWanted();
+            // With no helper up yet, the status and a key frame come by themselves once it is.
+            const status = live()?.status;
+            if (status) send(ws, { t: "status", ...status });
+            if (msg.h264) requestKeyFrame();
+          }
+        }
+      },
+      close(ws) {
+        clients.delete(ws);
+        if (talk?.owner === ws) endTalk();
+        log(`client ${ws.data.id} disconnected`);
+        helperMaybeUnwanted();
+      },
+    },
+  });
+
+  return {
+    port: server.port ?? options.port,
+    helperPid: () => ("proc" in helper ? helper.proc.pid : undefined),
+    async stop() {
+      endTalk();
+      const was = helper;
+      helper = { at: "closed" };
+      if ("timer" in was) clearTimeout(was.timer);
+      if ("proc" in was) {
+        was.proc.kill();
+        await was.proc.exited;
+      }
+      await server.stop(true);
+    },
+  };
+}

@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Gesture probe</title>
+    <style>
+      /* touch-action: none on body, in the first stylesheet, is how a web app opts in to pinch-and-drag. */
+      html, body { margin: 0; height: 100%; background: #000; color: #fff; font: 600 22px/1.3 system-ui, sans-serif; overflow: hidden; }
+      body { touch-action: none; }
+      #log { padding: 16px; white-space: pre-wrap; }
+      #dot { position: fixed; width: 24px; height: 24px; margin: -12px; border-radius: 50%; background: #6f6; left: 50%; top: 50%; }
+    </style>
+  </head>
+  <body>
+    <div id="log">Try each gesture. Every event shows here.</div>
+    <div id="dot"></div>
+    <script>
+      // Shows every input event the glasses deliver and sends them to the bridge log.
+      const logEl = document.getElementById("log");
+      const dot = document.getElementById("dot");
+      const t0 = performance.now();
+      const lines = [];
+      let queue = [];
+      let moves = null; // pointermove events are summed up, not listed one by one
+      function note(text) {
+        const line = `${((performance.now() - t0) / 1000).toFixed(2)} ${text}`;
+        lines.push(line);
+        logEl.textContent = lines.slice(-9).join("\n");
+        queue.push(line);
+      }
+      function flushMoves() {
+        if (!moves) return;
+        note(`pointermove x${moves.n} sumMovement ${moves.mx.toFixed(0)},${moves.my.toFixed(0)} client ${moves.x0.toFixed(0)},${moves.y0.toFixed(0)} -> ${moves.x.toFixed(0)},${moves.y.toFixed(0)} type ${moves.type}`);
+        moves = null;
+      }
+      setInterval(() => {
+        if (moves && performance.now() - moves.at > 250) flushMoves();
+        if (!queue.length) return;
+        const body = queue.join("\n");
+        queue = [];
+        fetch(`/gesture-log${location.search}`, { method: "POST", body, keepalive: true }).catch(() => {});
+      }, 400);
+      for (const type of ["keydown", "keyup"]) {
+        addEventListener(type, (e) => {
+          flushMoves();
+          note(`${type} key=${e.key} code=${e.code} keyCode=${e.keyCode} repeat=${e.repeat}`);
+          e.preventDefault();
+        });
+      }
+      for (const type of ["pointerdown", "pointerup", "pointercancel", "click", "dblclick", "contextmenu", "gesturestart", "gesturechange", "gestureend", "touchstart", "touchend"]) {
+        addEventListener(type, (e) => {
+          flushMoves();
+          note(`${type} ${e.pointerType ?? ""} client ${Math.round(e.clientX ?? -1)},${Math.round(e.clientY ?? -1)} buttons ${e.buttons ?? ""} scale ${e.scale ?? ""} rotation ${e.rotation ?? ""}`);
+        });
+      }
+      addEventListener("pointermove", (e) => {
+        moves ??= { n: 0, mx: 0, my: 0, x0: e.clientX, y0: e.clientY, type: e.pointerType };
+        moves.n++; moves.mx += e.movementX; moves.my += e.movementY; moves.x = e.clientX; moves.y = e.clientY; moves.at = performance.now();
+        dot.style.left = e.clientX + "px"; dot.style.top = e.clientY + "px";
+      });
+      addEventListener("wheel", (e) => note(`wheel delta ${e.deltaX.toFixed(1)},${e.deltaY.toFixed(1)},${e.deltaZ.toFixed(1)} mode ${e.deltaMode} ctrl ${e.ctrlKey}`), { passive: true });
+      addEventListener("gamepadconnected", (e) => note(`gamepad ${e.gamepad.id} axes ${e.gamepad.axes.length} buttons ${e.gamepad.buttons.length}`));
+      addEventListener("deviceorientation", (() => { let said = false; return (e) => { if (!said && e.alpha !== null) { said = true; note(`deviceorientation available alpha ${e.alpha.toFixed(0)}`); } }; })());
+      note(`ready ${innerWidth}x${innerHeight} maxTouchPoints ${navigator.maxTouchPoints}`);
+    </script>
+  </body>
+</html>

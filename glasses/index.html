@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mac screen</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <canvas id="screen"></canvas>
+    <div id="line" role="status" hidden></div>
+    <div id="ack" hidden></div>
+    <div id="talk" role="status" hidden>Listening</div>
+    <div id="strip" hidden>
+      <span id="strip-display"></span>
+      <span id="strip-zoom"></span>
+      <span id="strip-fps"></span>
+      <span id="strip-latency"></span>
+      <span id="strip-skydive"></span>
+    </div>
+    <noscript>This browser cannot run the viewer.</noscript>
+  </body>
+</html>
