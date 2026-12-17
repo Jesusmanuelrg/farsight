@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import type { Server, ServerWebSocket, Subprocess } from "bun";
 import {
+  BITRATE,
   FRAME_DELTA,
   FRAME_HEADER_BYTES,
   FRAME_KEY,
@@ -26,6 +27,7 @@ const STATIC: Record<string, string> = {
   "/style.css": "style.css",
   "/app.js": "app.js",
   "/screen.js": "screen.js",
+  "/battery.js": "battery.js",
   "/gestures": "gestures.html", // shows which input events the glasses deliver
   "/probe": "probe.html", // reports what the glasses offer for a direct path, and what the tunnel carries
   "/direct.js": "direct.js",
@@ -33,10 +35,12 @@ const STATIC: Record<string, string> = {
 
 const KEY_REQUEST_GAP_MS = 500;
 const PROBE_MAX_BYTES = 2_000_000;
+const LOG_MAX_BYTES = 4000;
 const BACKOFF_MIN_MS = 250;
 const BACKOFF_MAX_MS = 5000;
 const STABLE_RUN_MS = 5000;
 const GRACE_MS = 3000;
+const KILL_MS = 2000;
 
 export const STOP_NEEDS_ACCESSIBILITY = "Grant Accessibility to stop Skydive from here";
 export const NO_VIRTUAL_MIC = "No virtual microphone on the Mac";
@@ -57,16 +61,27 @@ export type BridgeOptions = {
   bitrate?: number;
   // Answer the glasses' offers for the direct path. Default: yes. Without it all video stays on the WebSocket.
   direct?: boolean;
-  // A client with more than this queued is behind by about one second of video.
+  // The backstop for a client that does not say it is behind: with more than this in the bridge's own queue for
+  // it, its video is held until the queue is short again. Default: one second of video. The kernel's buffers and
+  // a tunnel's fill before that queue starts to, so a client that trips it is many seconds behind already.
   slowClientBytes?: number;
   // The player gets this long after the last chunk to play out what it has queued before its input closes.
   playerDrainMs?: number;
   // How long the helper keeps running after the last client left, so a reconnect does not restart capture.
   helperGraceMs?: number;
+  // A helper told to stop has this long to leave before it is killed.
+  helperKillMs?: number;
+  // The least time between two requests for a key frame.
+  keyFrameGapMs?: number;
+  // A direct path whose queue stays over the limit this long is given up. Default: DIRECT.stalledMs.
+  directStalledMs?: number;
+  // How long no client may say behind before the bitrate goes up a step. Default: BITRATE.quietMs.
+  quietMs?: number;
   log?: (line: string) => void;
 };
 
-type Client = { id: number; h264: boolean; saidHello: boolean; needsKey: boolean };
+// held: the client said it is behind and gets no video until it says it has caught up.
+type Client = { id: number; h264: boolean; saidHello: boolean; needsKey: boolean; held: boolean };
 type Socket = ServerWebSocket<Client>;
 type Proc = Subprocess<"pipe", "pipe", "inherit">;
 
@@ -87,13 +102,20 @@ export function startBridge(options: BridgeOptions) {
   const log = options.log ?? ((line: string) => console.log(line));
   const slowClientBytes = options.slowClientBytes ?? (options.bitrate ?? VIDEO.bitrate) / 8;
   const graceMs = options.helperGraceMs ?? GRACE_MS;
+  const keyFrameGapMs = options.keyFrameGapMs ?? KEY_REQUEST_GAP_MS;
+  const quietMs = options.quietMs ?? BITRATE.quietMs;
+  const targetBitrate = options.bitrate ?? VIDEO.bitrate;
   const helperCmd = options.helper.endsWith(".ts") ? [process.execPath, options.helper] : [options.helper];
   const clients = new Set<Socket>();
 
   let helper: HelperState = { at: "stopped" };
   let seq = 0;
-  let lastKeyRequestAt = 0;
+  let lastKeyRequestAt = -Infinity;
+  let keyTimer: Timer | undefined;
   let backoffMs = BACKOFF_MIN_MS;
+  // One encoder serves every client, so the client on the slowest link sets it.
+  let bitrate = targetBitrate;
+  let quietTimer: Timer | undefined;
 
   const live = () => (helper.at === "running" || helper.at === "grace" ? helper : null);
   const watched = () => [...clients].some((ws) => ws.data.saidHello);
@@ -116,6 +138,36 @@ export function startBridge(options: BridgeOptions) {
     tellHelper({ keyframe: true });
   }
 
+  // At most one request per gap. Inside the gap the question is put off to its end, because a still screen
+  // brings no frame to ask again on. By then the key frame already asked for has usually served.
+  function wantKeyFrame() {
+    if (keyTimer) return;
+    const wait = lastKeyRequestAt + keyFrameGapMs - performance.now();
+    if (wait <= 0) return requestKeyFrame();
+    keyTimer = setTimeout(() => {
+      keyTimer = undefined;
+      if ([...clients].some(({ data }) => data.saidHello && data.h264 && data.needsKey && !data.held)) requestKeyFrame();
+    }, wait);
+  }
+
+  function setBitrate(next: number) {
+    if (next === bitrate) return;
+    bitrate = next;
+    log(`bitrate ${bitrate}`);
+    tellHelper({ bitrate });
+  }
+
+  // The quiet period starts over. At its end the bitrate goes up a step, and the next period starts.
+  function quiet() {
+    clearTimeout(quietTimer);
+    quietTimer = undefined;
+    if (bitrate >= targetBitrate || !watched()) return;
+    quietTimer = setTimeout(() => {
+      setBitrate(Math.min(targetBitrate, Math.round(bitrate * BITRATE.up)));
+      quiet();
+    }, quietMs);
+  }
+
   function relayVideo(record: Extract<HelperRecord, { type: "video" }>) {
     const frame = Buffer.allocUnsafe(FRAME_HEADER_BYTES + record.accessUnit.length);
     frame.writeUInt8(record.key ? FRAME_KEY : FRAME_DELTA, 0);
@@ -128,9 +180,10 @@ export function startBridge(options: BridgeOptions) {
     let someoneNeedsKey = false;
     for (const ws of clients) {
       const client = ws.data;
-      if (!client.saidHello || !client.h264) continue;
-      const channel = direct.channel(client.id);
-      const queued = channel ? channel.queued(slowClientBytes) : ws.getBufferedAmount();
+      if (!client.saidHello || !client.h264 || client.held) continue;
+      let channel = direct.video(client.id);
+      if (channel && direct.stalled(client.id, channel.bufferedAmount > slowClientBytes)) channel = null;
+      const queued = channel ? channel.bufferedAmount : ws.getBufferedAmount();
       if (!client.needsKey && queued > slowClientBytes) {
         client.needsKey = true;
         log(`client ${client.id} is slow, ${queued} bytes queued. Holding video until a key frame`);
@@ -146,18 +199,29 @@ export function startBridge(options: BridgeOptions) {
       if (channel) channel.send(frame);
       else ws.send(frame);
     }
-    if (someoneNeedsKey && performance.now() - lastKeyRequestAt > KEY_REQUEST_GAP_MS) requestKeyFrame();
+    if (someoneNeedsKey) wantKeyFrame();
   }
 
   // Frames in flight on the path a client just left may arrive after frames on its new one. A key frame
   // starts the new path, and the glasses drop what is older than the newest frame they hold.
   const direct = createDirect({
     log,
+    stalledMs: options.directStalledMs,
     changed(id) {
-      for (const ws of clients) if (ws.data.id === id) ws.data.needsKey = true;
-      requestKeyFrame();
+      const client = [...clients].find((ws) => ws.data.id === id)?.data;
+      if (!client) return;
+      client.needsKey = true;
+      if (!client.held) requestKeyFrame();
     },
   });
+
+  // SIGTERM lets the helper close an open talk before it leaves. One that does not leave is killed, or the
+  // bridge would wait for its exit forever.
+  function terminate(proc: Proc) {
+    proc.kill();
+    const timer = setTimeout(() => proc.kill("SIGKILL"), options.helperKillMs ?? KILL_MS);
+    void proc.exited.then(() => clearTimeout(timer));
+  }
 
   function onRecord(proc: Proc, record: HelperRecord) {
     if (record.type === "video") return relayVideo(record);
@@ -185,14 +249,15 @@ export function startBridge(options: BridgeOptions) {
     }
     helper = { at: "running", proc, startedAt, status: null };
     log(`helper started, pid ${proc.pid}`);
-    if (options.bitrate) tellHelper({ bitrate: options.bitrate });
+    tellHelper({ bitrate });
+    quiet();
     void (async () => {
       const feed = createRecordParser((record) => onRecord(proc, record));
       try {
         for await (const chunk of proc.stdout) feed(chunk);
       } catch (error) {
         log(`helper stream is broken: ${error}`);
-        proc.kill();
+        terminate(proc);
       }
       helperExited(proc, await proc.exited);
     })();
@@ -224,8 +289,8 @@ export function startBridge(options: BridgeOptions) {
     }
   }
 
-  // A client said hello.
   function helperWanted() {
+    if (!quietTimer) quiet();
     if (helper.at === "stopped" || helper.at === "blocked") {
       spawnHelper();
     } else if (helper.at === "grace") {
@@ -234,14 +299,14 @@ export function startBridge(options: BridgeOptions) {
     }
   }
 
-  // A client left.
   function helperMaybeUnwanted() {
     if (watched()) return;
+    quiet();
     if (helper.at === "running") {
       const { proc } = helper;
       const timer = setTimeout(() => {
         log(`nobody has watched for ${graceMs} ms, stopping the helper`);
-        proc.kill();
+        terminate(proc);
         helper = { at: "stopping", proc };
       }, graceMs);
       helper = { ...helper, at: "grace", timer };
@@ -270,15 +335,21 @@ export function startBridge(options: BridgeOptions) {
   type Talk = { owner: Socket; proc: Subprocess<"pipe", "ignore", "inherit"> };
   let talk: Talk | null = null;
 
+  // The page records until it is told the talk is off.
+  function talkFailed(ws: Socket, text: string) {
+    send(ws, { t: "talk", on: false });
+    send(ws, { t: "notice", level: "error", text });
+  }
+
   function startTalk(ws: Socket) {
-    if (!options.player) return send(ws, { t: "notice", level: "error", text: NO_VIRTUAL_MIC });
+    if (!options.player) return talkFailed(ws, NO_VIRTUAL_MIC);
     endTalk();
     let proc: Talk["proc"];
     try {
       proc = Bun.spawn(options.player, { stdin: "pipe", stdout: "ignore", stderr: "inherit" });
     } catch (error) {
       log(`cannot start the voice player: ${error}`);
-      return send(ws, { t: "notice", level: "error", text: VOICE_FAILED });
+      return talkFailed(ws, VOICE_FAILED);
     }
     const mine: Talk = { owner: ws, proc };
     talk = mine;
@@ -291,8 +362,7 @@ export function startBridge(options: BridgeOptions) {
       talk = null;
       log(`voice player exited with code ${code} during a talk`);
       tellHelper({ skydive: "voice.end" });
-      send(ws, { t: "talk", on: false });
-      send(ws, { t: "notice", level: "error", text: VOICE_FAILED });
+      talkFailed(ws, VOICE_FAILED);
     });
   }
 
@@ -311,7 +381,7 @@ export function startBridge(options: BridgeOptions) {
   }
 
   function talkAudio(ws: Socket, chunk: Uint8Array) {
-    if (talk?.owner !== ws || chunk.byteLength > TALK.maxChunkBytes) return;
+    if (talk?.owner !== ws) return;
     talk.proc.stdin.write(chunk);
     talk.proc.stdin.flush();
   }
@@ -322,35 +392,39 @@ export function startBridge(options: BridgeOptions) {
     return want.length === got.length && timingSafeEqual(want, got);
   }
 
-  const sharedJs = new Map<string, string>();
-  async function serveStatic(pathname: string) {
-    // The page address carries the access key, so it must never leave in a Referer header.
-    const headers = { "cache-control": "no-store", "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
+  // Nothing served here is secret, so the browser may keep it, and asks on each load whether it changed.
+  // The page's address carries the access key, so nothing the page asks for may name it in a Referer header.
+  async function serveStatic(req: Request, pathname: string) {
     const shared = SHARED[pathname];
-    if (shared) {
-      if (!sharedJs.has(pathname)) {
-        const source = await Bun.file(join(APP_DIR, "shared", shared)).text();
-        // The page imports its neighbours as .js.
-        sharedJs.set(pathname, new Bun.Transpiler({ loader: "ts" }).transformSync(source).replaceAll('.ts"', '.js"'));
-      }
-      return new Response(sharedJs.get(pathname), { headers: { ...headers, "content-type": "text/javascript; charset=utf-8" } });
-    }
     const name = STATIC[pathname];
-    if (!name) return new Response("not found", { status: 404 });
-    return new Response(Bun.file(join(GLASSES_DIR, name)), { headers });
+    if (!shared && !name) return new Response("not found", { status: 404 });
+    const file = Bun.file(shared ? join(APP_DIR, "shared", shared) : join(GLASSES_DIR, name!));
+    // The page imports its neighbours as .js.
+    const body = shared ? new Bun.Transpiler({ loader: "ts" }).transformSync(await file.text()).replaceAll('.ts"', '.js"') : await file.bytes();
+    const etag = `"${Bun.hash(body).toString(36)}"`;
+    const headers = {
+      "cache-control": "no-cache",
+      etag,
+      "content-type": shared ? "text/javascript; charset=utf-8" : file.type,
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+    };
+    if (req.headers.get("if-none-match") === etag) return new Response(null, { status: 304, headers });
+    return new Response(body, { headers });
   }
 
   let nextClientId = 1;
   const server: Server<Client> = Bun.serve<Client, never>({
     port: options.port,
     hostname: options.hostname ?? "127.0.0.1",
+    maxRequestBodySize: LOG_MAX_BYTES,
     fetch(req, srv) {
       const { pathname, searchParams } = new URL(req.url);
       const authorized = keyMatches(searchParams.get("k"));
-      if (pathname === "/gesture-log" && req.method === "POST") {
+      if (pathname === "/log" && req.method === "POST") {
         if (!authorized) return new Response("wrong key", { status: 403 });
         return req.text().then((text) => {
-          for (const line of text.slice(0, 4000).split("\n")) log(`gesture: ${line}`);
+          for (const line of text.split("\n")) log(`page: ${line}`);
           return new Response("ok");
         });
       }
@@ -361,12 +435,13 @@ export function startBridge(options: BridgeOptions) {
         for (let at = 0; at < body.length; at += 65_536) crypto.getRandomValues(body.subarray(at, at + 65_536));
         return new Response(body, { headers: { "cache-control": "no-store", "content-type": "application/octet-stream" } });
       }
-      if (pathname !== "/ws") return serveStatic(pathname);
+      if (pathname !== "/ws") return serveStatic(req, pathname);
       if (!authorized) return new Response("wrong key", { status: 403 });
-      const data: Client = { id: nextClientId++, h264: false, saidHello: false, needsKey: true };
+      const data: Client = { id: nextClientId++, h264: false, saidHello: false, needsKey: true, held: false };
       return srv.upgrade(req, { data }) ? undefined : new Response("expected a WebSocket", { status: 400 });
     },
     websocket: {
+      maxPayloadLength: TALK.maxChunkBytes,
       open(ws) {
         clients.add(ws);
         log(`client ${ws.data.id} connected`);
@@ -397,15 +472,32 @@ export function startBridge(options: BridgeOptions) {
             if (msg.on) startTalk(ws);
             else if (talk?.owner === ws) endTalk();
             break;
+          case "behind":
+            if (ws.data.held) break;
+            log(`client ${ws.data.id} is behind, holding its video`);
+            ws.data.held = true;
+            // What waits on the direct path is late already, and held travels on the WebSocket.
+            direct.drop(ws.data.id);
+            send(ws, { t: "held" });
+            setBitrate(Math.max(Math.min(BITRATE.floor, targetBitrate), Math.round(bitrate * BITRATE.down)));
+            quiet();
+            break;
+          case "caught":
+            if (!ws.data.held) break;
+            ws.data.held = false;
+            ws.data.needsKey = true;
+            wantKeyFrame();
+            break;
           case "hello": {
             ws.data.saidHello = true;
             ws.data.h264 = msg.h264;
             ws.data.needsKey = true;
+            ws.data.held = false;
             helperWanted();
             // With no helper up yet, the status and a key frame come by themselves once it is.
             const status = live()?.status;
             if (status) send(ws, { t: "status", ...status });
-            if (msg.h264) requestKeyFrame();
+            if (msg.h264) wantKeyFrame();
           }
         }
       },
@@ -421,15 +513,15 @@ export function startBridge(options: BridgeOptions) {
 
   return {
     port: server.port ?? options.port,
-    helperPid: () => ("proc" in helper ? helper.proc.pid : undefined),
     async stop() {
       endTalk();
       direct.stop();
       const was = helper;
       helper = { at: "closed" };
+      clearTimeout(quietTimer);
       if ("timer" in was) clearTimeout(was.timer);
       if ("proc" in was) {
-        was.proc.kill();
+        terminate(was.proc);
         await was.proc.exited;
       }
       await server.stop(true);

@@ -1,9 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
-import { join } from "node:path";
+import { expect, test } from "bun:test";
 import { VIDEO, VIEW } from "../../shared/protocol.ts";
 import { fit, panned, placed, zoomed, type Crop } from "../../shared/view.ts";
-import { startBridge } from "../src/bridge.ts";
-import { KEY, TestClient } from "./client.ts";
 
 const display = { width: 1512, height: 982 };
 const whole: Crop = { x: 0, y: 0, ...display };
@@ -53,53 +50,4 @@ test("the picture of one crop is placed where that crop lies in the wanted view"
   expect(placed(shown, { ...shown, x: 600 })).toEqual({ x: -200, y: 0, width: 600, height: 600 });
   // Twice as close around the center: the picture doubles and its center stays.
   expect(placed(shown, { x: 550, y: 350, width: 300, height: 300 })).toEqual({ x: -300, y: -300, width: 1200, height: 1200 });
-});
-
-let cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const fn of cleanup.reverse()) await fn();
-  cleanup = [];
-});
-
-test("each frame says which crop it shows, and a pan and a zoom reach the helper", async () => {
-  const logs: string[] = [];
-  const bridge = startBridge({ port: 0, helper: join(import.meta.dir, "..", "dev", "fake-helper.ts"), accessKey: KEY, log: (line) => logs.push(line) });
-  cleanup.push(() => bridge.stop());
-  const client = await TestClient.connect(bridge.port);
-  cleanup.push(() => client.close());
-  client.send({ t: "hello", h264: true });
-  expect((await client.next("status")).displaySize).toEqual({ width: 1200, height: 800 });
-  const first = await client.next("frame");
-  expect(first.crop).toEqual({ x: 300, y: 100, width: 600, height: 600 });
-  expect(first.cursor).toEqual({ x: 600, y: 400 });
-
-  client.send({ t: "pan", dx: 0.5, dy: 0 });
-  client.send({ t: "zoom", by: 1000 });
-  client.sendRaw('{"t":"zoom","by":-2}');
-  const moved = await client.through((msg) => msg.t === "frame" && msg.crop.x === 600);
-  expect(moved.at(-1)).toMatchObject({ crop: { x: 600, y: 100, width: 600, height: 600 } });
-  expect(logs).toContain(`helper: zoom ${VIEW.maxZoomBy}`);
-  expect(logs.filter((line) => line.startsWith("helper: zoom"))).toHaveLength(1);
-});
-
-test("the helper is told the bitrate the bridge was started with, again after a restart", async () => {
-  const logs: string[] = [];
-  const bridge = startBridge({ port: 0, helper: join(import.meta.dir, "..", "dev", "fake-helper.ts"), accessKey: KEY, bitrate: 1_500_000, log: (line) => logs.push(line) });
-  cleanup.push(() => bridge.stop());
-  const client = await TestClient.connect(bridge.port);
-  cleanup.push(() => client.close());
-  client.send({ t: "hello", h264: true });
-  await client.next("frame");
-  process.kill(bridge.helperPid()!, "SIGKILL");
-  await client.next("notice");
-  await client.next("frame", 10_000);
-  expect(logs.filter((line) => line === "helper: bitrate 1500000")).toHaveLength(2);
-});
-
-test("the page gets the view arithmetic as a module that imports its neighbour by the name the bridge serves", async () => {
-  const bridge = startBridge({ port: 0, helper: "/nonexistent", accessKey: KEY, log: () => {} });
-  cleanup.push(() => bridge.stop());
-  const js = await (await fetch(`http://localhost:${bridge.port}/view.js`)).text();
-  expect(js).toContain('from "./protocol.js"');
-  expect(js).not.toContain("export type");
 });

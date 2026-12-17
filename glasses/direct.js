@@ -4,7 +4,8 @@
 // nothing changes for the wearer: the video is on the WebSocket.
 import { DIRECT } from "./protocol.js";
 
-const RETRY_MS = 30_000;
+const RETRY_MIN_MS = 30_000;
+const RETRY_MAX_MS = 240_000;
 
 // What a connection settled on, for the log: the kinds of the two addresses, and the round trip between them.
 export async function pathOf(pc) {
@@ -34,6 +35,7 @@ export async function offerOf(pc) {
 export function createDirect({ send, frame, report }) {
   let pc = null;
   let retry = 0;
+  let retryMs = RETRY_MIN_MS;
 
   function close() {
     clearTimeout(retry);
@@ -41,7 +43,7 @@ export function createDirect({ send, frame, report }) {
     pc = null;
   }
 
-  async function start() {
+  async function offer() {
     close();
     if (typeof RTCPeerConnection === "undefined") return report("direct: this browser has no RTCPeerConnection");
     const mine = (pc = new RTCPeerConnection({ iceServers: [] }));
@@ -56,7 +58,8 @@ export function createDirect({ send, frame, report }) {
       report(`direct: ${why}, video is on the tunnel`);
       send({ t: "rtc", sdp: null });
       close();
-      retry = setTimeout(start, RETRY_MS);
+      retry = setTimeout(offer, retryMs);
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
     };
     channel.onclose = () => over("closed");
     mine.onconnectionstatechange = () => ["disconnected", "failed"].includes(mine.connectionState) && over(mine.connectionState);
@@ -66,9 +69,12 @@ export function createDirect({ send, frame, report }) {
   }
 
   return {
-    start,
+    // On a new socket: the path gets a fresh try, however often it failed on the last one.
+    start() {
+      retryMs = RETRY_MIN_MS;
+      offer();
+    },
     close,
-    // The bridge's answer.
     answer(sdp) {
       pc?.setRemoteDescription({ type: "answer", sdp }).catch((error) => report(`direct: the answer was refused: ${error}`));
     },

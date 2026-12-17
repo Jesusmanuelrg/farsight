@@ -1,9 +1,13 @@
 // Stands in for mac-helper: same stdio format, video from ffmpeg's moving test picture.
 // Its view is arithmetic only: the frames say which crop they show, and the picture stays the test picture.
-// ffmpeg cannot make a key frame on demand, so one comes every KEY_INTERVAL frames and the keyframe command is ignored.
+// ffmpeg cannot make a key frame on demand. It makes one every KEY_INTERVAL frames, and the fake calls it a key frame
+// only at the start and after a keyframe command, so a viewer that needs one gets none until the bridge asks.
 // FAKE_ACCESSIBILITY=1 reports the Accessibility permission as granted.
 // FAKE_BUSY=1 behaves like a helper that finds another one capturing: one log record, then exit with HELPER_EXIT_BUSY.
 // FAKE_BITRATE sets a constant bitrate, padded with filler, to flood a client in the slow client test.
+// FAKE_STILL=1 is a screen that does not change: after the first frame, only the key frames asked for are sent.
+// FAKE_GARBAGE=1 writes a record of no known type after the first status.
+// FAKE_DEAF=1 ignores SIGTERM.
 import { spawn } from "node:child_process";
 import {
   HELPER_EXIT_BUSY,
@@ -18,7 +22,7 @@ import {
 import { panned, zoomed, type Crop } from "../../shared/view.ts";
 
 const PICTURE = `testsrc2=size=${VIDEO.width}x${VIDEO.height}:rate=${VIDEO.fps}`;
-const KEY_INTERVAL = 15;
+const KEY_INTERVAL = 6;
 const bitrate = Number(process.env.FAKE_BITRATE ?? VIDEO.bitrate);
 const x264Params = `aud=1:repeat-headers=1${process.env.FAKE_BITRATE ? ":nal-hrd=cbr" : ""}`;
 
@@ -62,9 +66,13 @@ const AUD = Buffer.from([0, 0, 0, 1, 9]);
 const IDR_4 = Buffer.from([0, 0, 0, 1, 0x65]);
 const IDR_3 = Buffer.from([0, 0, 1, 0x65]);
 
+let keyWanted = true;
 function emitAccessUnit(unit: Buffer) {
+  const key = keyWanted && (unit.includes(IDR_4) || unit.includes(IDR_3));
+  if (key) keyWanted = false;
+  else if (process.env.FAKE_STILL === "1") return;
   const head = Buffer.alloc(21);
-  head.writeUInt8(unit.includes(IDR_4) || unit.includes(IDR_3) ? 1 : 0, 0);
+  head.writeUInt8(key ? 1 : 0, 0);
   head.writeDoubleLE(Date.now(), 1);
   [crop.x, crop.y, crop.width, crop.height, crop.x + crop.width / 2, crop.y + crop.height / 2].forEach((value, index) => head.writeUInt16LE(value, 9 + 2 * index));
   emit(HELPER_VIDEO, Buffer.concat([head, unit]));
@@ -97,6 +105,8 @@ ffmpeg.on("exit", (code) => process.exit(code ?? 1));
 process.on("exit", () => ffmpeg.kill("SIGKILL"));
 
 emitStatus();
+if (process.env.FAKE_GARBAGE === "1") emit(99, Buffer.alloc(1));
+if (process.env.FAKE_DEAF === "1") process.on("SIGTERM", () => {});
 emitLog(`fake helper sending a test picture at ${kbps} kbps`);
 
 for await (const line of console) {
@@ -137,6 +147,8 @@ for await (const line of console) {
     emitLog(`pan ${command.pan.dx} ${command.pan.dy}`);
   } else if (command.zoom) {
     emitLog(`zoom ${command.zoom}`);
+  } else if (command.keyframe) {
+    keyWanted = true;
   } else if (command.bitrate) {
     emitLog(`bitrate ${command.bitrate}`);
   } else if (command.skydive) {

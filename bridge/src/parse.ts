@@ -29,7 +29,7 @@ const MAX_CLIENT_MSG = 16_000;
 const COMMANDS = new Set<string>(COMMAND_LIST);
 const text = new TextDecoder();
 
-export function parseHelperStatus(json: string): HelperStatus {
+function parseHelperStatus(json: string): HelperStatus {
   const v = JSON.parse(json);
   const ok =
     Number.isInteger(v?.displayCount) &&
@@ -91,8 +91,8 @@ export function createRecordParser(onRecord: (record: HelperRecord) => void) {
   };
 }
 
-export function parseClientMsg(raw: string | Uint8Array): ClientMsg | null {
-  if (typeof raw !== "string" || raw.length > MAX_CLIENT_MSG) return null;
+export function parseClientMsg(raw: string): ClientMsg | null {
+  if (raw.length > MAX_CLIENT_MSG) return null;
   let v: any;
   try {
     v = JSON.parse(raw);
@@ -111,5 +111,6 @@ export function parseClientMsg(raw: string | Uint8Array): ClientMsg | null {
   if (v?.t === "rtc" && (typeof v.sdp === "string" || v.sdp === null)) return { t: "rtc", sdp: v.sdp };
   if (v?.t === "talk" && typeof v.on === "boolean") return { t: "talk", on: v.on };
   if (v?.t === "ping" && Number.isFinite(v.id)) return { t: "ping", id: v.id };
+  if (v?.t === "behind" || v?.t === "caught") return { t: v.t };
   return null;
 }

@@ -1,7 +1,7 @@
 // Contract between the three parts: mac-helper (Swift), bridge (Bun), glasses (web app).
 
-export type Zoom = "wide" | "normal" | "close";
-export const ZOOMS: Zoom[] = ["wide", "normal", "close"];
+export const ZOOMS = ["wide", "normal", "close"] as const;
+export type Zoom = (typeof ZOOMS)[number];
 // The view is a crop of one display: the square of some side around some point, cut to the display. The side runs
 // from VIEW.minSide points to the display's longer edge, where the crop is the whole display, letterboxed.
 // The names are coarse labels of it. wide: the whole display. close: a side of 300 points or less. normal: between.
@@ -11,8 +11,8 @@ export const VIEW = { minSide: 150, step: Math.SQRT2, maxZoomBy: 4 };
 export type View = { display: number; zoom: Zoom };
 
 // off: not running. idle: waiting. voice: a voice session is open and Skydive is listening. working: busy, no voice session.
-export type SkydiveState = "off" | "idle" | "voice" | "working";
-export const SKYDIVE_STATES: SkydiveState[] = ["off", "idle", "voice", "working"];
+export const SKYDIVE_STATES = ["off", "idle", "voice", "working"] as const;
+export type SkydiveState = (typeof SKYDIVE_STATES)[number];
 export type SkydiveAction = "voice.start" | "voice.end" | "stop";
 
 export type HelperStatus = {
@@ -24,9 +24,9 @@ export type HelperStatus = {
   skydive: SkydiveState; // read from Skydive's own menu about once a second. "off" without Accessibility
 };
 
-export type ViewStep = "display.next" | "display.prev" | "zoom.in" | "zoom.out";
-export type Command = ViewStep | "stop";
-export const COMMANDS: Command[] = ["display.next", "display.prev", "zoom.in", "zoom.out", "stop"];
+export const COMMANDS = ["display.next", "display.prev", "zoom.in", "zoom.out", "stop"] as const;
+export type Command = (typeof COMMANDS)[number];
+export type ViewStep = Exclude<Command, "stop">;
 
 // The glasses deliver Neural Band swipes as arrow keys and pinch as Enter.
 export const KEYMAP: Record<string, ViewStep> = {
@@ -56,6 +56,8 @@ export type ClientMsg =
   | { t: "zoom"; by: number } // closer by this factor, farther below one. zoom.in is by VIEW.step
   | { t: "rtc"; sdp: string | null } // an offer for the direct path, with its candidates. null: the path is gone, use the socket
   | { t: "talk"; on: boolean }
+  | { t: "behind" } // the frames arrive late: hold the video
+  | { t: "caught" } // the answer to held: start again, with a key frame
   | { t: "ping"; id: number };
 
 export type ServerMsg =
@@ -63,10 +65,11 @@ export type ServerMsg =
   | { t: "notice"; level: "info" | "error"; text: string }
   | { t: "talk"; on: boolean } // on: the Mac is playing this client's voice. off: it stopped, for any reason
   | { t: "rtc"; sdp: string } // the answer to an offer
+  | { t: "held" } // the answer to behind. No video follows it until the client says caught
   | { t: "pong"; id: number; serverNow: number };
 
 // Bridge to glasses, binary WebSocket message, little endian:
-//   u8 kind (1 = H.264 delta, 2 = H.264 key) | f64 captureMs (bridge wall clock) | u32 seq | frame view | Annex B access unit
+//   u8 kind (1 = H.264 delta, 2 = H.264 key) | f64 captureMs (the Mac's wall clock when the helper captured it) | u32 seq | frame view | Annex B access unit
 // The frame view says what the picture shows, so the glasses can move it themselves before the next one arrives:
 //   u16 x | u16 y | u16 width | u16 height (the crop, in points of the display) | u16 x | u16 y (the cursor, or NO_CURSOR twice)
 export const FRAME_VIEW_BYTES = 12;
@@ -76,6 +79,18 @@ export const NO_CURSOR = 0xffff;
 export const FRAME_DELTA = 1;
 export const FRAME_KEY = 2;
 export const VIDEO = { width: 600, height: 600, fps: 30, codec: "avc1.42E01F", bitrate: 350_000 };
+
+// A link that carries less than the video queues it, in buffers the bridge cannot see, and the picture runs ever
+// later. The glasses see it: each frame says when it was captured. After BEHIND.frames frames in a row older than
+// BEHIND.ageMs they say behind. The bridge sends that client no more video and says held, on the WebSocket, which
+// keeps its order: when held arrives, all that was queued has arrived. The glasses answer caught and get a key frame.
+// That key frame is the largest thing sent, so the frames right after it are late on any link: the glasses say
+// nothing more until BEHIND.settleMs after they painted it.
+export const BEHIND = { ageMs: 700, frames: 10, settleMs: 2000 };
+// Holding the video does not make it fit the link. Every behind also takes the bitrate down by BITRATE.down, to
+// BITRATE.floor at the least. Each BITRATE.quietMs without a behind takes it up by BITRATE.up, to the configured
+// one at the most. Up is the smaller step, so a link that cannot carry more is asked to seldom.
+export const BITRATE = { down: 0.7, up: 1.15, floor: 100_000, quietMs: 20_000 };
 
 // The direct path. Every video frame otherwise travels Mac, tunnel, glasses, also when both are on one network.
 // The glasses offer a WebRTC peer connection with no servers, so only addresses on the local network are tried, and

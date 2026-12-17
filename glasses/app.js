@@ -1,5 +1,6 @@
-// Constants come from app/shared/protocol.ts. The bridge serves it as /protocol.js, with the types stripped.
-import { DOUBLE_PINCH_MS, KEYMAP, PINCH_KEY, TALK, TAP_MS } from "./protocol.js";
+// Constants come from shared/protocol.ts. The bridge serves it as /protocol.js, with the types stripped.
+import { BEHIND, DOUBLE_PINCH_MS, KEYMAP, PINCH_KEY, TALK, TAP_MS } from "./protocol.js";
+import { reportBattery } from "./battery.js";
 import { createDirect } from "./direct.js";
 import { createScreen, h264Supported } from "./screen.js";
 
@@ -11,6 +12,7 @@ const SILENCE_LIMIT_MS = 6000;
 const RETRY_MIN_MS = 500;
 const RETRY_MAX_MS = 8000;
 const CLOCK_SAMPLES = 8;
+const GRANT_SCREEN_RECORDING = "Grant Screen Recording to the Mac helper";
 
 const ACK_LABEL = {
   "display.prev": "‹ Display",
@@ -57,6 +59,7 @@ function showStrip() {
   strip.classList.remove("faded");
   clearTimeout(stripTimer);
   stripTimer = setTimeout(() => strip.classList.add("faded"), STRIP_VISIBLE_MS);
+  renderStats();
 }
 
 let ackTimer = 0;
@@ -94,16 +97,36 @@ function onPong(msg) {
 
 // Paint times and latencies of the last second.
 let paints = [];
+let late = 0; // frames in a row older than BEHIND.ageMs
+let catching = false; // behind was said, and held has not come yet
+let settledAt = 0; // no frame counts as late before this. Infinity: the key frame after caught is not painted yet
 function recordPaint(captureMs) {
   const t = now();
   const offset = clockOffset();
   const latency = offset === undefined ? null : t + offset - captureMs;
   paints.push({ t, latency });
+  restartMs = 0;
+  if (settledAt === Infinity) settledAt = t + BEHIND.settleMs;
+  late = latency > BEHIND.ageMs && t >= settledAt ? late + 1 : 0;
+  if (late >= BEHIND.frames && !catching && ws?.readyState === WebSocket.OPEN) {
+    catching = true;
+    sendJson({ t: "behind" });
+  }
   return latency;
+}
+// The bridge's answer to behind. All that was queued has arrived, and the next frame is a fresh key frame.
+function onHeld() {
+  if (!catching) return;
+  catching = false;
+  late = 0;
+  settledAt = Infinity;
+  screen.reset();
+  sendJson({ t: "caught" });
 }
 function renderStats() {
   const cutoff = now() - 1000;
   paints = paints.filter((p) => p.t >= cutoff);
+  if (strip.classList.contains("faded")) return;
   const latencies = paints.map((p) => p.latency).filter((l) => l !== null).sort((a, b) => a - b);
   // The Mac sends frames only when the screen changes, so no paints means a still screen.
   $("strip-fps").textContent = paints.length ? `${paints.length} fps` : "still";
@@ -118,37 +141,50 @@ function renderStatus(status) {
   $("strip-skydive").textContent = status.skydive === "off" ? "" : `Skydive ${status.skydive}`;
   // Skydive changing what it does is worth a glance, so the strip comes back.
   if (lastStatus && lastStatus.skydive !== status.skydive) showStrip();
-  if (!status.screenCapture) pin("Grant Screen Recording to the Mac helper", "error");
-  else if (pinned?.text.startsWith("Grant Screen Recording")) pin(null);
+  if (!status.screenCapture) pin(GRANT_SCREEN_RECORDING, "error");
+  else if (pinned?.text === GRANT_SCREEN_RECORDING) pin(null);
   lastStatus = status;
-  screen.onDisplay(status.displaySize);
+  screen.onStatus(status);
 }
 
 let ws = null;
-let canDecode = false;
+let canDecode = null; // not known until the decoder has been asked
 
-// A fresh hello makes the bridge send a key frame first.
+// A fresh hello makes the bridge send a key frame first. A decoder that fails again before it has painted
+// a frame waits longer each time.
+let restartMs = 0;
+let restartTimer = 0;
 function restartVideo() {
-  screen.reset();
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: "hello", h264: true }));
+  if (restartTimer) return;
+  const restart = () => {
+    restartTimer = 0;
+    screen.reset();
+    sendJson({ t: "hello", h264: true });
+  };
+  if (restartMs) restartTimer = setTimeout(restart, restartMs);
+  else restart();
+  restartMs = Math.min(Math.max(restartMs * 2, RETRY_MIN_MS), RETRY_MAX_MS);
 }
-const report = (line) => fetch(`/gesture-log${location.search}`, { method: "POST", body: line, keepalive: true }).catch(() => {});
+const report = (line) => fetch(`/log${location.search}`, { method: "POST", body: line, keepalive: true }).catch(() => {});
 const screen = createScreen($("screen"), { painted: recordPaint, broken: restartVideo, send: sendJson, report });
-const direct = createDirect({ send: sendJson, frame: (data) => canDecode && screen.frame(data, true), report });
+const direct = createDirect({ send: sendJson, frame: (data) => screen.frame(data, true), report });
 
-// Frames given to the decoder and frames it gave back. A decoder that holds frames shows as a lasting gap.
-let reportedGap = null;
-setInterval(() => {
-  const { decoded, painted } = screen.counts;
-  const gap = decoded - painted;
-  if (gap === reportedGap || !decoded) return;
-  reportedGap = gap;
-  report(`decoder gap ${gap} (decoded ${decoded}, painted ${painted})`);
-}, 1000);
+// Sent when the socket is open and the decoder has been asked, whichever comes last.
+function hello() {
+  if (canDecode === null || ws?.readyState !== WebSocket.OPEN) return;
+  if (canDecode) {
+    screen.reset();
+    direct.start();
+    pin(null);
+  }
+  sendJson({ t: "hello", h264: canDecode });
+}
 
 let retryMs = RETRY_MIN_MS;
+let retryTimer = 0;
 let lastMessageAt = 0;
 function connect() {
+  clearTimeout(retryTimer);
   // The access key rides along from the page address.
   const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws${location.search}`);
   socket.binaryType = "arraybuffer";
@@ -158,39 +194,61 @@ function connect() {
     lastMessageAt = now();
     clockSamples = [];
     pingSentAt.clear();
-    if (canDecode) screen.reset();
-    socket.send(JSON.stringify({ t: "hello", h264: canDecode }));
-    if (canDecode) direct.start();
+    late = 0;
+    catching = false;
+    settledAt = 0;
+    hello();
     sendPing();
-    if (canDecode) pin(null);
     showStrip();
   };
   socket.onmessage = (event) => {
     lastMessageAt = now();
-    if (typeof event.data !== "string") return canDecode ? screen.frame(event.data) : undefined;
+    if (typeof event.data !== "string") return screen.frame(event.data);
     const msg = JSON.parse(event.data);
     if (msg.t === "status") renderStatus(msg);
     else if (msg.t === "notice") showNotice(msg.text, msg.level);
     else if (msg.t === "talk") onTalk(msg.on);
     else if (msg.t === "pong") onPong(msg);
     else if (msg.t === "rtc") direct.answer(msg.sdp);
+    else if (msg.t === "held") onHeld();
   };
-  socket.onclose = () => {
-    if (ws !== socket) return;
-    ws = null;
-    direct.close();
-    stopRecording();
-    onTalk(false);
-    if (canDecode) pin("Reconnecting");
-    setTimeout(connect, retryMs);
-    retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
-  };
+  socket.onclose = () => drop(socket);
 }
+
+// The socket is over, whether it closed or went quiet. A dead link can keep onclose waiting for a minute,
+// so the page does not wait for it.
+let asleep = false;
+function drop(socket) {
+  if (ws !== socket) return;
+  ws = null;
+  socket.onopen = socket.onmessage = socket.onclose = null;
+  socket.close();
+  direct.close();
+  stopRecording();
+  talksEnded = 0;
+  $("talk").hidden = true;
+  if (asleep) return;
+  if (canDecode) pin("Reconnecting");
+  retryTimer = setTimeout(connect, retryMs);
+  retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
+}
+
+function wake() {
+  retryMs = RETRY_MIN_MS;
+  if (!ws && !asleep) connect();
+}
+// Out of sight the page lets go of the socket, so the Mac stops capturing, and of the microphone.
+document.addEventListener("visibilitychange", () => {
+  asleep = document.hidden;
+  if (!asleep) return wake();
+  clearTimeout(retryTimer);
+  if (ws) drop(ws);
+});
+addEventListener("online", wake);
 
 function sendPing() {
   if (ws?.readyState !== WebSocket.OPEN) return;
-  // A link that went quiet without closing: drop it and reconnect.
-  if (now() - lastMessageAt > SILENCE_LIMIT_MS) return ws.close();
+  if (now() - lastMessageAt > SILENCE_LIMIT_MS) return drop(ws);
   const id = pingId++;
   pingSentAt.set(id, now());
   ws.send(JSON.stringify({ t: "ping", id }));
@@ -204,12 +262,19 @@ function sendJson(msg) {
 // A talk: the microphone is recorded as one WebM/Opus stream and sent in chunks while it lasts.
 // `recording` is what this page does. The indicator shows what the Mac confirmed.
 let recording = null; // { recorder }, with recorder null while the microphone opens
+// The bridge says off once for every talk, whoever ended it. These are the talks this page ended itself and
+// has not heard that off for yet. Any other off means the Mac ended the talk that is being recorded.
+let talksEnded = 0;
 function onTalk(on) {
   $("talk").hidden = !on;
+  if (on) return;
+  if (talksEnded) talksEnded--;
+  else stopRecording(true);
 }
 
 async function startRecording() {
   if (recording) return;
+  if (ws?.readyState !== WebSocket.OPEN) return showNotice("Not connected to the Mac", "error");
   const mine = (recording = { recorder: null });
   let stream;
   try {
@@ -222,29 +287,39 @@ async function startRecording() {
   }
   // The talk was cancelled while the microphone was opening.
   if (recording !== mine) return stream.getTracks().forEach((track) => track.stop());
-  const recorder = new MediaRecorder(stream, { mimeType: TALK.mimeType, audioBitsPerSecond: TALK.bitsPerSecond });
   const socket = ws;
-  // Chunks are read one after another, so they leave in the order they were recorded.
-  let sent = Promise.resolve();
-  recorder.ondataavailable = (event) => {
-    sent = sent.then(async () => {
-      const chunk = await event.data.arrayBuffer();
-      if (chunk.byteLength && socket?.readyState === WebSocket.OPEN) socket.send(chunk);
-    });
-  };
-  recorder.onstop = () => {
+  try {
+    const recorder = new MediaRecorder(stream, { mimeType: TALK.mimeType, audioBitsPerSecond: TALK.bitsPerSecond });
+    // Chunks are read one after another, so they leave in the order they were recorded.
+    let sent = Promise.resolve();
+    recorder.ondataavailable = (event) => {
+      sent = sent.then(async () => {
+        const chunk = await event.data.arrayBuffer();
+        if (chunk.byteLength && socket.readyState === WebSocket.OPEN) socket.send(chunk);
+      });
+    };
+    recorder.onstop = () => {
+      stream.getTracks().forEach((track) => track.stop());
+      // It stopped by itself.
+      if (recording === mine) stopRecording();
+      sent.then(() => socket.readyState === WebSocket.OPEN && socket.send(JSON.stringify({ t: "talk", on: false })));
+    };
+    recorder.start(TALK.chunkMs);
+    mine.recorder = recorder;
+  } catch {
     stream.getTracks().forEach((track) => track.stop());
-    sent.then(() => socket?.readyState === WebSocket.OPEN && socket.send(JSON.stringify({ t: "talk", on: false })));
-  };
-  mine.recorder = recorder;
-  sendJson({ t: "talk", on: true });
-  recorder.start(TALK.chunkMs);
+    recording = null;
+    return showNotice("This browser cannot record a talk", "error");
+  }
+  socket.send(JSON.stringify({ t: "talk", on: true }));
 }
 
-function stopRecording() {
+function stopRecording(byTheMac = false) {
   const was = recording;
   recording = null;
-  if (was?.recorder && was.recorder.state !== "inactive") was.recorder.stop();
+  if (!was?.recorder) return;
+  if (!byTheMac) talksEnded++;
+  if (was.recorder.state !== "inactive") was.recorder.stop();
 }
 
 let lastPinchAt = -Infinity;
@@ -319,7 +394,8 @@ addEventListener("keydown", (event) => {
   screen.step(command);
 });
 
-
+connect();
+reportBattery(report);
 canDecode = await h264Supported();
 if (!canDecode) pin("This browser cannot decode the stream", "error");
-connect();
+hello();

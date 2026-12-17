@@ -3,16 +3,11 @@
 import { RTCPeerConnection, type RTCDataChannel } from "werift";
 import { DIRECT, FRAME_PROBE, FRAME_PROBE_END } from "../../shared/protocol.ts";
 
-export type DirectChannel = {
-  send(frame: Uint8Array): void;
-  // Bytes not yet sent. Past `limit` for DIRECT.stalledMs the channel is given up, and video is back on the WebSocket.
-  queued(limit: number): number;
-};
-
 type Peer = { pc: RTCPeerConnection; video: RTCDataChannel | null; stalledAt: number | null };
 
 // changed(id): the client's video channel opened or closed, so its next frame must be a key frame.
-export function createDirect(deps: { log: (line: string) => void; changed: (id: number) => void }) {
+export function createDirect(deps: { log: (line: string) => void; changed: (id: number) => void; stalledMs?: number }) {
+  const stalledMs = deps.stalledMs ?? DIRECT.stalledMs;
   const peers = new Map<number, Peer>();
 
   function drop(id: number) {
@@ -73,23 +68,22 @@ export function createDirect(deps: { log: (line: string) => void; changed: (id: 
       }
     },
 
-    channel(id: number): DirectChannel | null {
+    // The client's open video channel, if it has one.
+    video: (id: number) => peers.get(id)?.video ?? null,
+
+    // To be asked once per frame: is the channel's queue over the limit? Over it for DIRECT.stalledMs, the channel
+    // is given up: true, and the client's video is back on the WebSocket.
+    stalled(id: number, over: boolean) {
       const peer = peers.get(id);
-      const video = peer?.video;
-      if (!peer || !video) return null;
-      return {
-        send: (frame) => video.send(Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength)),
-        queued(limit) {
-          const queued = video.bufferedAmount;
-          if (queued <= limit) peer.stalledAt = null;
-          else if (peer.stalledAt === null) peer.stalledAt = performance.now();
-          else if (performance.now() - peer.stalledAt > DIRECT.stalledMs) {
-            deps.log(`client ${id} is stalled on the direct path, ${queued} bytes queued. Back to the WebSocket`);
-            drop(id);
-          }
-          return queued;
-        },
-      };
+      if (!peer) return false;
+      if (!over) peer.stalledAt = null;
+      else if (peer.stalledAt === null) peer.stalledAt = performance.now();
+      else if (performance.now() - peer.stalledAt > stalledMs) {
+        deps.log(`client ${id} is stalled on the direct path. Back to the WebSocket`);
+        drop(id);
+        return true;
+      }
+      return false;
     },
 
     drop,

@@ -5,7 +5,9 @@
 import { FRAME_HEADER_BYTES, FRAME_KEY, VIDEO, VIEW } from "./protocol.js";
 import { fit, frameView, panned, placed, sameCrop, zoomed } from "./view.js";
 
-const DECODE_QUEUE_LIMIT = VIDEO.fps;
+// More frames than this waiting in the decoder is a picture that runs late. It starts again from a key frame.
+const DECODE_QUEUE_LIMIT = 5;
+const REPORT_EVERY_MS = 5000;
 // After the last pan or zoom the Mac has this long to show the wanted crop. Then its own crop is believed.
 const SETTLE_MS = 400;
 // Wheel travel that doubles the picture. A browser reports a trackpad pinch as a wheel with the control key.
@@ -21,12 +23,10 @@ export async function h264Supported() {
   }
 }
 
-const REPORT_EVERY_MS = 5000;
-
 // painted(captureMs): a frame is on the canvas. Returns its age in ms, or null while the clocks are not matched.
 // broken(): the decoder needs a fresh key frame. send(msg): to the bridge. report(line): to the bridge's log.
 export function createScreen(canvas, { painted, broken, send, report }) {
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { alpha: false });
   canvas.width = VIDEO.width;
   canvas.height = VIDEO.height;
 
@@ -34,9 +34,9 @@ export function createScreen(canvas, { painted, broken, send, report }) {
   let waitingForKey = true;
   let newest = -1; // sequence number of the last frame given to the decoder
   const sent = new Map(); // by sequence number: what is known of a frame the decoder holds
-  const counts = { decoded: 0, painted: 0 };
 
   let display = null; // size of the Mac's display in points
+  let displayId = null;
   let shown = null; // { frame, crop, cursor }: the newest decoded frame, kept open to be drawn again
   let wanted = null; // the crop the wearer asked for, while the Mac's frames show another
   let settle = 0;
@@ -47,9 +47,9 @@ export function createScreen(canvas, { painted, broken, send, report }) {
 
   // What the screen was like on this device, for whoever reads the bridge's log.
   setInterval(() => {
-    if (!ages.length) return;
+    if (!ages.length && !sent.size) return;
     const known = ages.filter((age) => age !== null).sort((a, b) => a - b);
-    report(`screen ${ages.length} frames in ${REPORT_EVERY_MS / 1000} s, ${direct} of them direct, age p50 ${known.length ? middle(known, 0.5) : "?"} p95 ${known.length ? middle(known, 0.95) : "?"} ms`);
+    report(`screen ${ages.length} frames in ${REPORT_EVERY_MS / 1000} s, ${direct} of them direct, age p50 ${known.length ? middle(known, 0.5) : "?"} p95 ${known.length ? middle(known, 0.95) : "?"} ms, ${sent.size} in the decoder`);
     ages = [];
     direct = 0;
   }, REPORT_EVERY_MS);
@@ -104,7 +104,6 @@ export function createScreen(canvas, { painted, broken, send, report }) {
         shown?.frame.close();
         shown = { frame, crop: known.crop, cursor: known.cursor };
         paint();
-        counts.painted++;
         ages.push(painted(known.captureMs));
         if (known.onDirect) direct++;
         if (askedAt && !sameCrop(known.crop, askedAt.crop)) {
@@ -120,8 +119,9 @@ export function createScreen(canvas, { painted, broken, send, report }) {
     decoder = mine;
   }
 
-  // `onDirect`: the message came on the direct path, not on the WebSocket.
   function frame(data, onDirect = false) {
+    // A decoder that failed takes nothing until it is made again.
+    if (decoder?.state !== "configured") return;
     const view = new DataView(data);
     const kind = view.getUint8(0);
     const seq = view.getUint32(9, true);
@@ -132,7 +132,6 @@ export function createScreen(canvas, { painted, broken, send, report }) {
     if (decoder.decodeQueueSize > DECODE_QUEUE_LIMIT) return broken();
     waitingForKey = false;
     newest = seq;
-    counts.decoded++;
     sent.set(seq, { captureMs: view.getFloat64(1, true), onDirect, ...frameView(view) });
     decoder.decode(
       new EncodedVideoChunk({
@@ -164,7 +163,7 @@ export function createScreen(canvas, { painted, broken, send, report }) {
     return null;
   }
 
-  // The wheel zooms without steps. Its travel is gathered and sent once per painted frame.
+  // Desktop browsers only. The wheel zooms without steps: its travel is gathered and sent once per painted frame.
   let wheelBy = 1;
   let wheelFrame = 0;
   addEventListener(
@@ -189,16 +188,21 @@ export function createScreen(canvas, { painted, broken, send, report }) {
     frame,
     pan,
     zoomEnd,
-    counts,
     // A view step the bridge was just sent.
     step(command) {
       if (command === "zoom.in") zoom(VIEW.step);
       else if (command === "zoom.out") zoom(1 / VIEW.step);
     },
-    // From the status. Another display has other crops, so what was wanted on the old one is over.
-    onDisplay(size) {
-      if (display && (display.width !== size.width || display.height !== size.height)) wanted = null;
-      display = size;
+    // Another display has other crops, also one of the same size, so what was wanted on the old one is over.
+    onStatus({ view, displaySize }) {
+      const id = `${view.display} ${displaySize.width}x${displaySize.height}`;
+      if (id !== displayId) {
+        wanted = null;
+        askedAt = null;
+        clearTimeout(settle);
+      }
+      displayId = id;
+      display = displaySize;
     },
   };
 }

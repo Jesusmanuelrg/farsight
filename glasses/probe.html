@@ -15,13 +15,14 @@
       // Reports what this browser offers for a direct path to the Mac and what the tunnel carries.
       // Every line is shown here and sent to the bridge log, where it starts with "probe".
       import { DIRECT, FRAME_PROBE_END } from "./protocol.js";
+      import { reportBattery } from "./battery.js";
       import { offerOf, pathOf } from "./direct.js";
 
       const shown = [];
       function note(text) {
         shown.push(text);
         document.getElementById("log").textContent = shown.join("\n");
-        fetch(`/gesture-log${location.search}`, { method: "POST", body: `probe ${text}`, keepalive: true }).catch(() => {});
+        fetch(`/log${location.search}`, { method: "POST", body: `probe ${text}`, keepalive: true }).catch(() => {});
       }
       const kbps = (bytes, ms) => Math.round((bytes * 8) / ms);
 
@@ -29,6 +30,7 @@
         `apis RTCPeerConnection ${typeof RTCPeerConnection !== "undefined"} WebTransport ${typeof WebTransport !== "undefined"} VideoDecoder ${typeof VideoDecoder !== "undefined"} encodedStreams ${typeof RTCRtpScriptTransform !== "undefined" || "createEncodedStreams" in (globalThis.RTCRtpReceiver?.prototype ?? {})}`,
       );
       note(`agent ${navigator.userAgent}`);
+      await reportBattery(note);
 
       // What the tunnel carries, for comparison: five round trips, then one megabyte down.
       async function tunnel() {

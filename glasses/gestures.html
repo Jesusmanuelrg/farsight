@@ -39,7 +39,7 @@
         if (!queue.length) return;
         const body = queue.join("\n");
         queue = [];
-        fetch(`/gesture-log${location.search}`, { method: "POST", body, keepalive: true }).catch(() => {});
+        fetch(`/log${location.search}`, { method: "POST", body, keepalive: true }).catch(() => {});
       }, 400);
       for (const type of ["keydown", "keyup"]) {
         addEventListener(type, (e) => {

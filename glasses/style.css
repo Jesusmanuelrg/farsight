@@ -45,13 +45,13 @@ body {
   background: #000;
   white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 #line {
   top: 0;
   padding: calc(var(--unit) * 1.5) calc(var(--unit) * 3);
   text-align: center;
+  text-overflow: ellipsis;
 }
 
 #line.error {
