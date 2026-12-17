@@ -1,12 +1,11 @@
 // Runs the helper, drives it over stdin, and checks the record stream.
-// Usage: bun check/check.ts   (from app/mac-helper, after `swift build -c release`)
+// Usage: bun check/check.ts [display]   (from mac-helper, after `swift build -c release`). Captures for about 20 s.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createRecordParser } from "../../bridge/src/parse.ts";
 import { VIDEO, type HelperStatus, type Zoom } from "../../shared/protocol.ts";
 import { readView, type Crop } from "../../shared/view.ts";
+import { failures, finish, sleep, startHelper, until } from "./harness.ts";
 
-const root = join(import.meta.dir, "..");
 const out = join(import.meta.dir, "out");
 mkdirSync(out, { recursive: true });
 
@@ -15,15 +14,10 @@ const frames: Frame[] = [];
 const statuses: { at: number; status: HelperStatus }[] = [];
 const logs: string[] = [];
 const chunks: Uint8Array[] = [];
-const failures: string[] = [];
 
-const helper = Bun.spawn([join(root, ".build/release/mac-helper")], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 const started = performance.now();
 const now = () => performance.now() - started;
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const send = (cmd: object) => { helper.stdin.write(JSON.stringify(cmd) + "\n"); helper.stdin.flush(); };
-
-const feed = createRecordParser((record) => {
+const helper = startHelper((record) => {
   if (record.type === "video") {
     const { crop } = readView(new DataView(record.view.buffer, record.view.byteOffset));
     frames.push({ at: now(), key: record.key, bytes: record.accessUnit.length, captureMs: record.captureMs, crop });
@@ -34,13 +28,8 @@ const feed = createRecordParser((record) => {
     logs.push(record.text);
   }
 });
-const reader = (async () => {
-  try {
-    for await (const chunk of helper.stdout) feed(chunk);
-  } catch (error) {
-    failures.push(`stdout is not the record format: ${error}`);
-  }
-})();
+const { send } = helper;
+const waitFor = (what: string, ok: () => boolean, ms: number) => until(ok, ms, what);
 
 // The most bits in any one-second window.
 function peakBitsPerSecond(list: Frame[]) {
@@ -53,15 +42,6 @@ function peakBitsPerSecond(list: Frame[]) {
     peak = Math.max(peak, sum * 8);
   }
   return peak;
-}
-
-async function waitFor(what: string, ok: () => boolean, ms: number) {
-  const until = now() + ms;
-  while (!ok()) {
-    if (now() > until) { failures.push(`timed out waiting for ${what}`); return false; }
-    await sleep(5);
-  }
-  return true;
 }
 
 await waitFor("first status", () => statuses.length > 0, 3000);
@@ -106,7 +86,7 @@ if (first.displayCount > 1) {
 await showView(home, "wide", 300);
 snapshots.pop();
 
-// No key frame may appear on its own.
+// No key frame may appear on its own, and with none the encoder's cap on any one second must hold.
 const quietFrom = frames.length;
 await sleep(10_000);
 const quiet = frames.slice(quietFrom);
@@ -114,6 +94,7 @@ const strayKeys = quiet.filter((f) => f.key).length;
 const quietPeak = peakBitsPerSecond(quiet);
 console.log(`10 s without requests: ${quiet.length} frames, ${strayKeys} key frames, peak 1 s window ${(quietPeak / 1000).toFixed(1)} kbps`);
 if (strayKeys) failures.push(`${strayKeys} key frames appeared without a request`);
+if (quietPeak > 1.3 * VIDEO.bitrate) failures.push(`${(quietPeak / 1000).toFixed(0)} kbps in one second without a key frame, over 1.3 times the target`);
 
 // A key frame request while the screen is still must be answered from the kept frame.
 for (let i = 0; i < 3; i++) {
@@ -133,10 +114,8 @@ for (let i = 0; i < 3; i++) {
 }
 
 const endedAt = now();
-helper.stdin.end();
-const exitCode = await Promise.race([helper.exited, sleep(3000).then(() => "timeout")]);
-if (exitCode !== 0) { failures.push(`helper exit after stdin close: ${exitCode}`); helper.kill(); }
-await reader;
+const exitCode = await helper.stop();
+if (exitCode !== 0) failures.push(`helper exit after stdin close: ${exitCode ?? "none within 3 s"}`);
 
 const h264 = join(out, "capture.h264");
 writeFileSync(h264, Buffer.concat(chunks));
@@ -171,7 +150,7 @@ const bytes = frames.reduce((n, f) => n + f.bytes, 0);
 const peak = peakBitsPerSecond(frames);
 const keys = frames.filter((f) => f.key);
 console.log(`frames: ${frames.length}, key frames: ${keys.length}, largest key frame: ${Math.max(...keys.map((f) => f.bytes))} bytes`);
-console.log(`average bitrate: ${((bytes * 8) / seconds / 1000).toFixed(1)} kbps over ${seconds.toFixed(1)} s, peak 1 s window: ${(peak / 1000).toFixed(1)} kbps (target ${VIDEO.bitrate / 1000})`);
+console.log(`average bitrate: ${((bytes * 8) / seconds / 1000).toFixed(1)} kbps over ${seconds.toFixed(1)} s, peak 1 s window with the key frames asked for: ${(peak / 1000).toFixed(1)} kbps (target ${VIDEO.bitrate / 1000})`);
 const perSecond: number[] = [];
 for (const f of frames) { const i = Math.floor(f.at / 1000); perSecond[i] = (perSecond[i] ?? 0) + f.bytes * 8 / 1000; }
 console.log(`kbps per second: ${Array.from(perSecond, (v) => (v ?? 0).toFixed(0)).join(" ")}`);
@@ -180,5 +159,4 @@ console.log("status records:");
 for (const s of statuses) console.log(`  ${(s.at / 1000).toFixed(2)} s ${JSON.stringify(s.status)}`);
 console.log("log records:", logs.length ? logs : "none");
 console.log(`h264: ${h264}`);
-console.log(failures.length ? `FAIL\n  ${failures.join("\n  ")}` : "PASS");
-process.exit(failures.length ? 1 : 0);
+finish();

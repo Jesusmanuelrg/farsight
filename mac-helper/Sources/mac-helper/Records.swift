@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-// Mirrors app/shared/protocol.ts. Stdout carries records only: u32 bodyLength | u8 type | body.
+// Mirrors shared/protocol.ts. Stdout carries records only: u32 bodyLength | u8 type | body.
 enum Video {
     static let width = 600
     static let height = 600
@@ -27,17 +27,18 @@ enum RecordType: UInt8 {
 
 final class RecordWriter {
     private let lock = NSLock()
+    /// Called when stdout can no longer be written. Set before a second thread writes.
+    var readerGone: () -> Void = { exit(0) }
 
     func video(key: Bool, captureMs: Double, view: FrameView, accessUnit: Data) {
-        var body = Data(capacity: 21 + accessUnit.count)
-        body.append(key ? 1 : 0)
-        withUnsafeBytes(of: captureMs.bitPattern.littleEndian) { body.append(contentsOf: $0) }
+        var head = Data(capacity: 21)
+        head.append(key ? 1 : 0)
+        withUnsafeBytes(of: captureMs.bitPattern.littleEndian) { head.append(contentsOf: $0) }
         let cursor = view.cursor.map { [$0.x, $0.y] } ?? [CGFloat(FrameView.noCursor), CGFloat(FrameView.noCursor)]
         for value in [view.crop.minX, view.crop.minY, view.crop.width, view.crop.height] + cursor {
-            withUnsafeBytes(of: UInt16(min(max(value.rounded(.down), 0), CGFloat(FrameView.noCursor))).littleEndian) { body.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt16(min(max(value.rounded(.down), 0), CGFloat(FrameView.noCursor))).littleEndian) { head.append(contentsOf: $0) }
         }
-        body.append(accessUnit)
-        write(.video, body)
+        write(.video, head, accessUnit)
     }
 
     func status(_ status: Status) {
@@ -46,27 +47,31 @@ final class RecordWriter {
     }
 
     func log(_ text: String) {
-        FileHandle.standardError.write(Data(("mac-helper: " + text + "\n").utf8))
         write(.log, Data(text.utf8))
     }
 
-    private func write(_ type: RecordType, _ body: Data) {
+    /// `tail` is written as it is, after the rest: an access unit is never copied into a record.
+    private func write(_ type: RecordType, _ body: Data, _ tail: Data = Data()) {
         var record = Data(capacity: 5 + body.count)
-        withUnsafeBytes(of: UInt32(body.count).littleEndian) { record.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(body.count + tail.count).littleEndian) { record.append(contentsOf: $0) }
         record.append(type.rawValue)
         record.append(body)
         lock.lock()
         defer { lock.unlock() }
-        record.withUnsafeBytes { raw in
-            var offset = 0
-            while offset < raw.count {
-                let n = Darwin.write(STDOUT_FILENO, raw.baseAddress! + offset, raw.count - offset)
-                if n > 0 {
-                    offset += n
-                } else if errno != EINTR && errno != EAGAIN {
-                    exit(0) // the reader is gone
+        for part in [record, tail] {
+            let written = part.withUnsafeBytes { raw in
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(STDOUT_FILENO, raw.baseAddress! + offset, raw.count - offset)
+                    if n > 0 {
+                        offset += n
+                    } else if errno != EINTR && errno != EAGAIN {
+                        return false
+                    }
                 }
+                return true
             }
+            if !written { return readerGone() }
         }
     }
 }

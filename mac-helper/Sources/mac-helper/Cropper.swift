@@ -5,7 +5,11 @@ import CoreVideo
 /// Cuts a rectangle out of a captured display and scales it into the picture, aspect fit on black.
 /// The capture never changes with the view, so a pan or a zoom costs one scale and no capture restart.
 final class Cropper {
-    private var pool: CVPixelBufferPool?
+    private let pool: CVPixelBufferPool
+    /// The last picture and what it was made from: a still picture is asked for again at every refine step.
+    /// The encoder may still be reading it. A picture is never written to after it is made, and the pool
+    /// hands a buffer out again only once nobody holds it.
+    private var last: (source: CVPixelBuffer, crop: CGRect, picture: CVPixelBuffer)?
 
     init?() {
         let attributes: [CFString: Any] = [
@@ -14,12 +18,15 @@ final class Cropper {
             kCVPixelBufferHeightKey: Video.height,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
         ]
-        guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &pool) == kCVReturnSuccess else { return nil }
+        var created: CVPixelBufferPool?
+        guard CVPixelBufferPoolCreate(nil, nil, attributes as CFDictionary, &created) == kCVReturnSuccess, let created else { return nil }
+        pool = created
     }
 
     /// `crop` is in points of a display of `displaySize` points. The source holds that whole display.
     func picture(from source: CVPixelBuffer, crop: CGRect, displaySize: CGSize) -> CVPixelBuffer? {
-        guard let pool, CVPixelBufferGetPlaneCount(source) == 2 else { return nil }
+        if let last, last.source === source, last.crop == crop { return last.picture }
+        guard CVPixelBufferGetPlaneCount(source) == 2 else { return nil }
         let sourceWidth = CVPixelBufferGetWidth(source) & ~1, sourceHeight = CVPixelBufferGetHeight(source) & ~1
         let kx = CGFloat(sourceWidth) / displaySize.width, ky = CGFloat(sourceHeight) / displaySize.height
         let width = min(max(Int(ViewState.even(crop.width * kx)), 2), sourceWidth)
@@ -53,6 +60,7 @@ final class Cropper {
         guard vImageScale_Planar8(&luma, &lumaOut, nil, vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError,
               vImageScale_CbCr8(&chroma, &chromaOut, nil, vImage_Flags(kvImageHighQualityResampling)) == kvImageNoError else { return nil }
         CVBufferPropagateAttachments(source, out)
+        last = (source, crop, out)
         return out
     }
 }

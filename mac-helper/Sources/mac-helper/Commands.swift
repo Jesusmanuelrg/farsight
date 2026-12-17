@@ -23,8 +23,8 @@ enum Command {
         if let step = (object["step"] as? String).flatMap(ViewStep.init(rawValue:)) {
             self = .step(step)
         } else if let view = object["view"] as? [String: Any], let display = view["display"] as? Int,
-                  let side = (view["zoom"] as? String).flatMap(ViewState.side(named:)) {
-            self = .view(display: display, side: side)
+                  let zoom = (view["zoom"] as? String).flatMap(Zoom.init(rawValue:)) {
+            self = .view(display: display, side: zoom.side)
         } else if let factor = (object["zoom"] as? NSNumber)?.doubleValue, factor > 0 {
             self = .zoom(by: factor)
         } else if let pan = object["pan"] as? [String: Any],
@@ -46,7 +46,7 @@ enum Command {
 struct Status: Encodable, Equatable {
     struct View: Encodable, Equatable {
         let display: Int
-        let zoom: String
+        let zoom: Zoom
     }
 
     struct Size: Encodable, Equatable {
@@ -59,5 +59,5 @@ struct Status: Encodable, Equatable {
     let displayCount: Int
     let screenCapture: Bool
     let accessibility: Bool
-    let skydive: String
+    let skydive: Skydive.State
 }

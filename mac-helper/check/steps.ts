@@ -1,38 +1,42 @@
 // View steps written back to back must all take effect, in order, and land on the crop the glasses compute for them.
-// Usage: bun check/steps.ts   (from app/mac-helper, after `swift build -c release`). Captures for about 2 s.
-import { join } from "node:path";
-import { createRecordParser } from "../../bridge/src/parse.ts";
+// Usage: bun check/steps.ts   (from mac-helper, after `swift build -c release`). Captures for about 2 s.
 import { VIEW, type HelperStatus } from "../../shared/protocol.ts";
-import { readView, sameCrop, zoomed, type Crop, type Point } from "../../shared/view.ts";
+import { panned, readView, sameCrop, zoomed, type Crop, type Point } from "../../shared/view.ts";
+import { failures, finish, sleep, startHelper, until } from "./harness.ts";
 
-const helper = Bun.spawn([join(import.meta.dir, "..", ".build", "release", "mac-helper")], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
 const statuses: HelperStatus[] = [];
 const views: { crop: Crop; cursor: Point | null }[] = [];
-const feed = createRecordParser((record) => {
+const helper = startHelper((record) => {
   if (record.type === "status") statuses.push(record.status);
   if (record.type === "video") views.push(readView(new DataView(record.view.buffer, record.view.byteOffset)));
 });
-(async () => {
-  for await (const chunk of helper.stdout) feed(chunk);
-})();
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-for (let i = 0; i < 300 && !statuses.length; i++) await sleep(10);
-if (!statuses.length) { helper.kill("SIGKILL"); console.log("FAIL\n  no status from the helper"); process.exit(1); }
+if (!(await until(() => statuses.length > 0, 3000, "a status from the helper"))) {
+  await helper.stop();
+  finish();
+}
 const start = statuses[0]!;
-helper.stdin.write('{"step":"display.next"}\n{"step":"zoom.in"}\n{"step":"zoom.in"}\n');
-helper.stdin.flush();
+const PAN = { dx: 0.25, dy: 0.25 };
+helper.send({ step: "display.next" }, { step: "zoom.in" }, { step: "zoom.in" }, { pan: PAN }, { step: "zoom.out" });
 await sleep(1200);
 const end = statuses.at(-1)!;
-helper.stdin.end();
-if ((await Promise.race([helper.exited, sleep(3000)])) === undefined) helper.kill("SIGKILL");
+await helper.stop();
 
 // The other display starts whole, or at the side the first one had, which was whole.
 const size = end.displaySize;
 const last = views.at(-1);
+const cursor = last?.cursor ?? null;
 let want: Crop = { x: 0, y: 0, ...size };
-for (let i = 0; i < 2; i++) want = zoomed(want, size, last?.cursor ?? null, VIEW.step);
+for (let i = 0; i < 2; i++) want = zoomed(want, size, cursor, VIEW.step);
+want = zoomed(panned(want, size, PAN.dx, PAN.dy), size, cursor, 1 / VIEW.step);
+// The helper then keeps the cursor out of the outer 15% of the view (`following` in ViewState.swift), which the glasses do not predict.
+if (cursor) {
+  const margin = Math.min(want.width, want.height) * 0.15;
+  const edge = (at: number, low: number, side: number) => (at < low + margin ? at - margin : at > low + side - margin ? at + margin - side : low);
+  want = panned({ ...want, x: edge(cursor.x, want.x, want.width), y: edge(cursor.y, want.y, want.height) }, size, 0, 0);
+}
 const display = (start.view.display + 1) % start.displayCount;
-console.log(`start ${JSON.stringify(start.view)} of ${start.displayCount} displays, after display.next + zoom.in + zoom.in: ${JSON.stringify(end.view)}, crop ${JSON.stringify(last?.crop)}`);
-const ok = start.view.zoom === "wide" && end.view.display === display && last !== undefined && sameCrop(last.crop, want);
-console.log(ok ? "PASS" : `FAIL\n  expected display ${display} and crop ${JSON.stringify(want)}`);
-process.exit(ok ? 0 : 1);
+console.log(`start ${JSON.stringify(start.view)} of ${start.displayCount} displays, after display.next, zoom.in twice, a pan and zoom.out: ${JSON.stringify(end.view)}, crop ${JSON.stringify(last?.crop)}`);
+if (start.view.zoom !== "wide" || end.view.display !== display || !last || !sameCrop(last.crop, want)) {
+  failures.push(`expected display ${display} and crop ${JSON.stringify(want)}`);
+}
+finish();

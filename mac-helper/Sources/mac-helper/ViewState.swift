@@ -8,11 +8,32 @@ struct Display: Equatable {
     var size: CGSize {
         CGSize(width: ViewState.even(bounds.width, down: true), height: ViewState.even(bounds.height, down: true))
     }
+
+    /// A global point in points of this display, nil when it is on another one.
+    func local(_ point: CGPoint) -> CGPoint? {
+        bounds.contains(point) ? CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY) : nil
+    }
+}
+
+/// Zoom in protocol.ts: the coarse label of a view that the status carries.
+enum Zoom: String, Encodable {
+    case wide, normal, close
+
+    /// The side a view asked for by name gets. Sides at or under that of `close` show one display pixel
+    /// or less per picture pixel.
+    var side: CGFloat {
+        switch self {
+        case .wide: return .greatestFiniteMagnitude
+        case .normal: return 600
+        case .close: return 300
+        }
+    }
 }
 
 /// The one piece of view state. `crop` is in points, local to the display. It is the square of some side around
 /// some point, cut to the display: at the largest side it is the whole display. The same arithmetic is in
 /// shared/view.ts, where the glasses use it to move the picture before the Mac answers.
+/// `display` is an index into the list the view was made for: `make` holds it inside.
 struct ViewState: Equatable {
     var display: Int
     var crop: CGRect
@@ -24,20 +45,10 @@ struct ViewState: Equatable {
 
     var side: CGFloat { max(crop.width, crop.height) }
 
-    /// The name the status carries. Sides at or under 300 points show one display pixel or less per picture pixel.
-    func zoomName(displays: [Display]) -> String {
+    func zoom(displays: [Display]) -> Zoom {
         let size = displays[display].size
-        if crop.width >= size.width && crop.height >= size.height { return "wide" }
-        return side <= 300 ? "close" : "normal"
-    }
-
-    static func side(named name: String) -> CGFloat? {
-        switch name {
-        case "wide": return .greatestFiniteMagnitude
-        case "normal": return 600
-        case "close": return 300
-        default: return nil
-        }
+        if crop.width >= size.width && crop.height >= size.height { return .wide }
+        return side <= Zoom.close.side ? .close : .normal
     }
 
     /// A view of that side. It centers on the cursor when the cursor is on the display,
@@ -45,10 +56,9 @@ struct ViewState: Equatable {
     static func make(display: Int, side: CGFloat, displays: [Display], cursor: CGPoint, previous: ViewState?) -> ViewState {
         let index = min(max(display, 0), displays.count - 1)
         let size = displays[index].size
-        let bounds = displays[index].bounds
         var center = CGPoint(x: size.width / 2, y: size.height / 2)
-        if bounds.contains(cursor) {
-            center = CGPoint(x: cursor.x - bounds.minX, y: cursor.y - bounds.minY)
+        if let local = displays[index].local(cursor) {
+            center = local
         } else if let previous, previous.display == index {
             center = CGPoint(x: previous.crop.midX, y: previous.crop.midY)
         }
@@ -60,12 +70,11 @@ struct ViewState: Equatable {
     /// Closer for a factor above one, farther below. The point under the cursor stays where it is in the picture
     /// when the cursor is in the crop, else the center does.
     func zoomed(by factor: CGFloat, cursor: CGPoint, displays: [Display]) -> ViewState {
-        guard displays.indices.contains(display), factor > 0 else { return self }
+        guard factor > 0 else { return self }
         let size = displays[display].size
-        let bounds = displays[display].bounds
         // Whole points, as the cursor travels in the frame view: the glasses must land on the same crop.
-        let local = CGPoint(x: (cursor.x - bounds.minX).rounded(.down), y: (cursor.y - bounds.minY).rounded(.down))
-        let focus = crop.contains(local) ? local : CGPoint(x: crop.midX, y: crop.midY)
+        let local = displays[display].local(cursor).map { CGPoint(x: $0.x.rounded(.down), y: $0.y.rounded(.down)) }
+        let focus = local.flatMap { crop.contains($0) ? $0 : nil } ?? CGPoint(x: crop.midX, y: crop.midY)
         let extent = ViewState.extent(side: side / factor, in: size)
         let next = CGRect(
             x: focus.x - (focus.x - crop.minX) * extent.width / crop.width,
@@ -78,10 +87,7 @@ struct ViewState: Equatable {
 
     /// Moves the crop only when the cursor is inside the dead-zone margin of an edge.
     func following(cursor: CGPoint, displays: [Display]) -> ViewState {
-        guard displays.indices.contains(display) else { return self }
-        let bounds = displays[display].bounds
-        guard bounds.contains(cursor) else { return self }
-        let p = CGPoint(x: cursor.x - bounds.minX, y: cursor.y - bounds.minY)
+        guard let p = displays[display].local(cursor) else { return self }
         let margin = min(crop.width, crop.height) * ViewState.deadZone
         var next = crop
         if p.x < crop.minX + margin { next.origin.x = p.x - margin }
@@ -95,7 +101,6 @@ struct ViewState: Equatable {
 
     /// Moves the crop by a fraction of its own size, for a drag on the glasses.
     func panned(dx: CGFloat, dy: CGFloat, displays: [Display]) -> ViewState {
-        guard displays.indices.contains(display) else { return self }
         var state = self
         state.crop.origin.x += dx * crop.width
         state.crop.origin.y += dy * crop.height

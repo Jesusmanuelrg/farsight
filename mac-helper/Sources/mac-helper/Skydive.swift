@@ -4,7 +4,7 @@ import ApplicationServices
 /// Skydive is driven through its own Session menu, which works whichever app is in front.
 /// The menu also tells what Skydive is doing: its items change with the session.
 enum Skydive {
-    enum State: String {
+    enum State: String, Encodable {
         case off // not running
         case idle
         case voice // a voice session is open: Skydive is listening

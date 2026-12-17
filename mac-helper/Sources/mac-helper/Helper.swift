@@ -3,10 +3,13 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import ScreenCaptureKit
+import VideoToolbox
 
-/// Owns the view state, the capture stream and the encoder. Everything runs on `queue`.
+/// Owns the view state, the capture stream and the encoder, and touches them on `queue` only.
+/// Skydive and the microphone have `skydiveQueue`. The encoder hands each frame over on a thread of
+/// VideoToolbox, which writes it out and reports back to `queue`.
 final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
-    private let queue = DispatchQueue(label: "mac-helper.state")
+    private let queue = DispatchQueue(label: "mac-helper.state", qos: .userInteractive)
     private let writer = RecordWriter()
 
     private let displays: [Display]
@@ -22,13 +25,15 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     private var lastBuffer: CVPixelBuffer? // the whole display, as last captured
     private var lastPTS = CMTime.invalid
     private var needKey = true
+    private var bitrate = Video.bitrate
+    private var encoderWorks = false // it has delivered a frame
     private var viewGeneration = 0
     private var encodedView: ViewState?
+    private var encodedCursor: CGPoint?
     private var lastEncodeAt = DispatchTime(uptimeNanoseconds: 0)
     private var recropPending = false
 
     private var timer: DispatchSourceTimer?
-    private var ticks = 0
     private var lastStatus: Status?
 
     /// Skydive and the microphone are reached through other processes, which can be slow or hung.
@@ -38,28 +43,31 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     private var followedCursor = CGPoint(x: -1, y: -1)
 
     override init() {
-        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
-        // Left to right, so display.prev and display.next match where the displays sit.
-        displays = ids.prefix(Int(count))
-            .map { Display(id: $0, bounds: CGDisplayBounds($0)) }
-            .sorted { ($0.bounds.minX, $0.bounds.minY) < ($1.bounds.minX, $1.bounds.minY) }
+        displays = Helper.activeDisplays()
+        guard !displays.isEmpty else {
+            writer.log("this Mac has no active display")
+            exit(1)
+        }
         let main = displays.firstIndex { $0.id == CGMainDisplayID() } ?? 0
-        view = ViewState.make(display: main, side: .greatestFiniteMagnitude, displays: displays,
-                              cursor: Helper.cursor(), previous: nil)
+        view = ViewState.make(display: main, side: Zoom.wide.side, displays: displays, cursor: Helper.cursor(), previous: nil)
         captured = main
         super.init()
     }
 
+    /// Left to right, so display.prev and display.next match where the displays sit.
+    private static func activeDisplays() -> [Display] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        CGGetActiveDisplayList(UInt32(ids.count), &ids, &count)
+        return ids.prefix(Int(count))
+            .map { Display(id: $0, bounds: CGDisplayBounds($0)) }
+            .sorted { ($0.bounds.minX, $0.bounds.minY) < ($1.bounds.minX, $1.bounds.minY) }
+    }
+
     func start() {
+        writer.readerGone = { [unowned self] in shutdown(code: 0) }
         queue.async { [self] in
-            encoder = Encoder(bitrate: Video.bitrate) { [self] key, captureMs, view, unit in
-                writer.video(key: key, captureMs: captureMs, view: view, accessUnit: unit)
-                if unit.count > Helper.refinedBytes { queue.async { [self] in lastGainAt = .now() } }
-            }
-            if encoder == nil { writer.log("could not create the H.264 encoder") }
-            for problem in encoder?.problems ?? [] { writer.log(problem) }
+            encoder = makeEncoder()
             cropper = Cropper()
             if cropper == nil { writer.log("could not create the picture buffers") }
             // A helper that died during a talk left Skydive listening and the input on the virtual microphone.
@@ -69,7 +77,9 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
             sendStatus(force: true)
             refreshSkydive()
             startTimer()
-            guard CGPreflightScreenCaptureAccess() else {
+            // macOS shows its own request for each permission that is missing, in the name of the app that started the bridge.
+            AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
+            guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
                 writer.log("Screen Recording is not granted. Grant it in System Settings, then restart the helper.")
                 return
             }
@@ -91,19 +101,28 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
                 view = view.panned(dx: dx, dy: dy, displays: displays)
                 viewChanged()
             case .keyframe: keyFrameNow()
-            case .bitrate(let bitrate): encoder?.setBitrate(min(max(bitrate, 50_000), 5_000_000))
+            case .bitrate(let wanted):
+                bitrate = min(max(wanted, 50_000), 5_000_000)
+                encoder?.setBitrate(bitrate)
             case .skydive(let action): skydive(action)
             }
         }
     }
 
-    func shutdown() {
-        skydiveQueue.sync { _ = Skydive.closeOpenTalk() }
-        queue.async { [self] in
-            timer?.cancel()
-            guard let stream else { exit(0) }
-            stream.stopCapture { _ in exit(0) }
-            queue.asyncAfter(deadline: .now() + 1) { exit(0) }
+    /// The one way out, from any thread. A talk still open is closed first, behind whatever Skydive is being
+    /// told at that moment. `skydiveQueue` runs one block at a time and this one never returns, so of several
+    /// calls only the first does anything.
+    func shutdown(code: Int32) {
+        skydiveQueue.async { [self] in
+            Skydive.closeOpenTalk()
+            let stopped = DispatchSemaphore(value: 0)
+            queue.async { [self] in
+                timer?.cancel()
+                guard let stream else { stopped.signal(); return }
+                stream.stopCapture { _ in stopped.signal() }
+            }
+            _ = stopped.wait(timeout: .now() + 1)
+            exit(code)
         }
     }
 
@@ -127,7 +146,7 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         // A single display has no other to go to: the sender still hears back.
         if displays.count == 1, step == .displayNext || step == .displayPrev { return sendStatus(force: true) }
         // A whole display stays whole on the next one, whatever their sizes.
-        let side = view.zoomName(displays: displays) == "wide" ? .greatestFiniteMagnitude : view.side
+        let side = view.zoom(displays: displays) == .wide ? Zoom.wide.side : view.side
         switch step {
         case .displayNext: setView(display: (view.display + 1) % displays.count, side: side)
         case .displayPrev: setView(display: (view.display + displays.count - 1) % displays.count, side: side)
@@ -151,12 +170,15 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func startTimer() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(33))
+        timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
         timer.setEventHandler { [self] in
-            followCursor()
-            viewChanged()
-            ticks += 1
-            if ticks % 30 == 0 { refreshSkydive() } // once a second. The status that follows also picks up permission changes
+            // The status that follows also says when Accessibility was granted or taken away.
+            refreshSkydive()
+            // The displays are read once, at the start. Another arrangement gets another helper: the bridge starts it.
+            if Helper.activeDisplays() != displays {
+                writer.log("the displays changed")
+                shutdown(code: 0)
+            }
         }
         timer.resume()
         self.timer = timer
@@ -210,7 +232,6 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         self.stream = stream
         captured = view.display
-        needKey = true
         stream.startCapture { [self] error in
             if let error { writer.log("capture did not start: \(error.localizedDescription)") }
         }
@@ -222,20 +243,16 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         switchDisplay()
         guard view != encodedView, !recropPending else { return }
         let sinceLast = DispatchTime.now().uptimeNanoseconds - lastEncodeAt.uptimeNanoseconds
-        if sinceLast >= Helper.recropGapNs { return recrop() }
+        if sinceLast >= Helper.recropGapNs { return encode() }
         recropPending = true
         queue.asyncAfter(deadline: lastEncodeAt + .nanoseconds(Int(Helper.recropGapNs))) { [self] in
             recropPending = false
-            if view != encodedView { recrop() }
+            if view != encodedView { encode() }
         }
     }
 
     /// A drag sends a pan for every frame the glasses paint. More pictures than that would only queue up.
     private static let recropGapNs: UInt64 = 12_000_000
-
-    private func recrop() {
-        encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
-    }
 
     /// Points the stream at the display of `view`. One change is in flight at a time; later ones coalesce.
     private func switchDisplay() {
@@ -244,9 +261,16 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         switching = true
         let finish: (Error?) -> Void = { [self] error in
             queue.async { [self] in
-                if let error { writer.log("capture update failed: \(error.localizedDescription)") }
-                captured = target
                 switching = false
+                if let error {
+                    writer.log("capture update failed: \(error.localizedDescription)")
+                    // The capture is still of the old display, so the view goes back to what was last shown of it.
+                    stream.updateConfiguration(configuration(for: captured)) { _ in }
+                    view = encodedView.flatMap { $0.display == captured ? $0 : nil }
+                        ?? .make(display: captured, side: Zoom.wide.side, displays: displays, cursor: Helper.cursor(), previous: nil)
+                    return sendStatus(force: true)
+                }
+                captured = target
                 lastBuffer = nil
                 needKey = true
                 viewGeneration += 1
@@ -272,7 +296,7 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
                         return
                     }
                     lastBuffer = pixelBuffer
-                    encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
+                    encode()
                 }
             }
         }
@@ -282,16 +306,31 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, !switching, sampleBuffer.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
-              let raw = attachments.first?[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
+              let info = attachments.first, let raw = info[.status] as? Int, SCFrameStatus(rawValue: raw) == .complete,
               let pixelBuffer = sampleBuffer.imageBuffer else { return }
         lastBuffer = pixelBuffer
         followCursor()
+        if changedOutsideView(info[.dirtyRects], in: pixelBuffer) { return }
         encode(pts: sampleBuffer.presentationTimeStamp)
+    }
+
+    /// The capture is of the whole display and says what changed on it, in pixels of its buffer. When all of
+    /// that is outside the view and the view is where it was, the frame would be the picture already sent.
+    /// No list, or an empty one, says nothing: then the frame is encoded.
+    private func changedOutsideView(_ dirtyRects: Any?, in buffer: CVPixelBuffer) -> Bool {
+        let display = displays[view.display]
+        guard !needKey, view == encodedView, display.local(Helper.cursor()) == encodedCursor,
+              let rects = dirtyRects as? [NSDictionary], !rects.isEmpty else { return false }
+        let size = display.size
+        let toPixels = CGAffineTransform(scaleX: CGFloat(CVPixelBufferGetWidth(buffer)) / size.width, y: CGFloat(CVPixelBufferGetHeight(buffer)) / size.height)
+        // The cropper rounds the view to even pixels.
+        let crop = view.crop.applying(toPixels).insetBy(dx: -2, dy: -2)
+        return rects.allSatisfy { CGRect(dictionaryRepresentation: $0).map { !$0.intersects(crop) } ?? false }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         writer.log("capture stopped: \(error.localizedDescription)")
-        exit(1)
+        shutdown(code: 1)
     }
 
     // MARK: Encode
@@ -299,14 +338,15 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The screen may be still, so answer from the last frame instead of waiting for the next one.
     private func keyFrameNow() {
         needKey = true
-        encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
+        encode()
     }
 
     /// The encoder holds a changing picture to the bitrate, so the frame a change ends on is soft, and small text
     /// in it cannot be read. Given the same picture again it spends the next frames' share on what is still
     /// missing. So a picture that stopped changing is sent again, at the frame rate, for as long as that adds
     /// something: until no frame has been larger than `refinedBytes` for `refinedAfterMs`. How fast the picture
-    /// gets sharp is set by the bitrate alone.
+    /// gets sharp is set by the bitrate alone. `refinedBytes` is not scaled with it: at 100 kbps a scaled limit
+    /// sent half again as many frames and the picture was no sharper after 4 s.
     /// The first repeat is always sent: some decoders, the one in the glasses among them, show a frame only once
     /// the next one arrives, so without it the picture would stay one change behind.
     private static let refinedBytes = 600
@@ -321,14 +361,15 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         let now = DispatchTime.now().uptimeNanoseconds
         let sinceChange = now - lastChangeAt.uptimeNanoseconds
         // A change in the last frame interval has made its own frame.
-        if sinceChange >= Helper.frameNs - 2_000_000 { encode(pts: CMClockGetTime(CMClockGetHostTimeClock()), change: false) }
+        if sinceChange >= Helper.frameNs - 2_000_000 { encode(change: false) }
         let gaining = now - lastGainAt.uptimeNanoseconds < UInt64(Helper.refinedAfterMs) * 1_000_000
         guard gaining, sinceChange < UInt64(Helper.refineForMs) * 1_000_000 else { return refining = false }
         queue.asyncAfter(deadline: .now() + .nanoseconds(Int(Helper.frameNs))) { [self] in refine() }
     }
 
-    /// Encodes the view of the last captured display. `change`: the picture may differ from the one before.
-    private func encode(pts: CMTime, change: Bool = true) {
+    /// Encodes the view of the last captured display. `pts`: when that display was captured, nil for a picture
+    /// made now from one captured earlier. `change`: the picture may differ from the one before.
+    private func encode(pts: CMTime? = nil, change: Bool = true) {
         guard let encoder, let cropper, let lastBuffer, !switching, view.display == captured else { return }
         let display = displays[view.display]
         guard let picture = cropper.picture(from: lastBuffer, crop: view.crop, displaySize: display.size) else {
@@ -342,31 +383,62 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
             }
         }
         let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
-        let ageMs = max(0, CMTimeGetSeconds(hostNow - pts) * 1000)
+        let ageMs = pts.map { max(0, CMTimeGetSeconds(hostNow - $0) * 1000) } ?? 0
         let captureMs = Date().timeIntervalSince1970 * 1000 - ageMs
-        var stamp = pts
+        var stamp = pts ?? hostNow
         if lastPTS.isValid, stamp <= lastPTS { stamp = lastPTS + CMTime(value: 1, timescale: 1000) }
         lastPTS = stamp
-        let cursor = Helper.cursor()
-        let shown = FrameView(
-            crop: view.crop,
-            cursor: display.bounds.contains(cursor) ? CGPoint(x: cursor.x - display.bounds.minX, y: cursor.y - display.bounds.minY) : nil)
-        let status = encoder.encode(picture, pts: stamp, captureMs: captureMs, view: shown, forceKey: needKey)
-        if status == noErr { needKey = false } else { writer.log("encode failed: \(status)") }
+        let shown = FrameView(crop: view.crop, cursor: display.local(Helper.cursor()))
+        let key = needKey
+        needKey = false
+        let status = encoder.encode(picture, pts: stamp, captureMs: captureMs, view: shown, forceKey: key)
+        if status != noErr { frameLost(by: encoder, status, key: key) }
         encodedView = view
+        encodedCursor = shown.cursor
         lastEncodeAt = .now()
+    }
+
+    private func makeEncoder() -> Encoder? {
+        encoderWorks = false
+        let encoder = Encoder(bitrate: bitrate, emit: { [self] key, captureMs, view, unit in
+            writer.video(key: key, captureMs: captureMs, view: view, accessUnit: unit)
+            queue.async { [self] in
+                encoderWorks = true
+                if unit.count > Helper.refinedBytes { lastGainAt = .now() }
+            }
+        }, lost: { [self] encoder, status, key in
+            queue.async { [self] in frameLost(by: encoder, status, key: key) }
+        })
+        if encoder == nil { writer.log("could not create the H.264 encoder") }
+        for problem in encoder?.problems ?? [] { writer.log(problem) }
+        return encoder
+    }
+
+    /// A frame that did not come out: refused, failed with `status`, or dropped (noErr). After an error the
+    /// decoder may have missed a picture the encoder builds on, and a lost key frame is still owed, so the next
+    /// frame is a key frame. The time counts as a gain, which keeps a running refine loop sending.
+    /// A session can become invalid for good, as when the hardware encoder is reset under it. An encoder that
+    /// has worked is then replaced. One that never has is given up, or this would repeat 30 times a second.
+    private func frameLost(by encoder: Encoder, _ status: OSStatus, key: Bool) {
+        guard encoder === self.encoder else { return }
+        writer.log("the encoder lost a frame: \(status)")
+        if key || status != noErr { needKey = true }
+        lastGainAt = .now()
+        guard status == kVTInvalidSessionErr else { return }
+        if !encoderWorks { writer.log("a new encoder is no better. No more video from this helper.") }
+        self.encoder = encoderWorks ? makeEncoder() : nil
     }
 
     // MARK: Status and Skydive
 
     private func sendStatus(force: Bool) {
         let status = Status(
-            view: .init(display: view.display, zoom: view.zoomName(displays: displays)),
+            view: .init(display: view.display, zoom: view.zoom(displays: displays)),
             displaySize: .init(width: Int(displays[view.display].size.width), height: Int(displays[view.display].size.height)),
             displayCount: displays.count,
             screenCapture: CGPreflightScreenCaptureAccess(),
             accessibility: AXIsProcessTrusted(),
-            skydive: skydiveState.rawValue)
+            skydive: skydiveState)
         guard force || status != lastStatus else { return }
         lastStatus = status
         writer.status(status)
@@ -388,9 +460,14 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
                 return writer.log("Accessibility is not granted, so Skydive was not told \(action.rawValue).")
             }
             // Skydive listens to the Mac's input, so that is the virtual microphone for as long as the voice session is open.
-            if action == .voiceStart, let problem = MicRoute.engage() { writer.log("voice.start: \(problem)") }
-            if let problem = Skydive.perform(action) { writer.log("\(action.rawValue): \(problem)") }
-            if action != .voiceStart, let problem = MicRoute.release() { writer.log("\(action.rawValue): \(problem)") }
+            // Without it Skydive would listen to the room, and nothing here would end that.
+            if action == .voiceStart, let problem = MicRoute.engage() {
+                MicRoute.release()
+                return writer.log("voice.start: \(problem)")
+            }
+            let failure = Skydive.perform(action)
+            if let failure { writer.log("\(action.rawValue): \(failure)") }
+            if action != .voiceStart || failure != nil, let problem = MicRoute.release() { writer.log("\(action.rawValue): \(problem)") }
         }
         refreshSkydive()
     }

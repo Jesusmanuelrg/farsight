@@ -1,21 +1,19 @@
 // How readable is text right after the view lands on it, and how fast does it clear once the screen is still?
 // Shows a page of text, moves the view away and back onto it, and compares the picture the stream carries
 // with a reference of the same view after two seconds at 5 Mbps.
-// Usage: bun check/sharp.ts [name] [bits per second]   (after `swift build -c release`). Captures for about 10 s.
+// Usage: bun check/sharp.ts [name] [bits per second]   (from mac-helper, after `swift build -c release`). Captures for about 10 s.
 // Pictures go to check/out/sharp-<name>-*.png
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createRecordParser } from "../../bridge/src/parse.ts";
 import { VIDEO } from "../../shared/protocol.ts";
 import { readView, sameCrop, type Crop } from "../../shared/view.ts";
+import { failures, finish, sleep, startHelper, until as wait } from "./harness.ts";
 
 const name = process.argv[2] ?? "run";
 const bitrate = Number(process.argv[3] ?? VIDEO.bitrate);
 const STILL_MS = 4000;
 const out = join(import.meta.dir, "out");
 mkdirSync(out, { recursive: true });
-const failures: string[] = [];
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const run = (cmd: string[]) => {
   const p = Bun.spawnSync(cmd, { stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
@@ -33,27 +31,20 @@ const page = Bun.spawn(["swift", join(import.meta.dir, "page.swift"), String(PAG
 // The script is compiled first, which takes a few seconds.
 const { value: ready } = await page.stdout.getReader().read();
 if (!ready) {
-  console.log("FAIL\n  the page of text did not open");
-  process.exit(1);
+  failures.push("the page of text did not open");
+  finish();
 }
 
 type Frame = { at: number; key: boolean; bytes: number; crop: Crop };
 const frames: Frame[] = [];
 const chunks: Uint8Array[] = [];
-const helper = Bun.spawn([process.env.HELPER ?? join(import.meta.dir, "..", ".build", "release", "mac-helper")], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
-const send = (cmd: object) => { helper.stdin.write(JSON.stringify(cmd) + "\n"); helper.stdin.flush(); };
-const feed = createRecordParser((record) => {
+const helper = startHelper((record) => {
   if (record.type !== "video") return;
   frames.push({ at: performance.now(), key: record.key, bytes: record.accessUnit.length, ...readView(new DataView(record.view.buffer, record.view.byteOffset)) });
   chunks.push(record.accessUnit.slice());
 });
-const reader = (async () => { for await (const chunk of helper.stdout) feed(chunk); })();
-async function until(what: string, ok: () => boolean, ms: number) {
-  const deadline = performance.now() + ms;
-  while (!ok() && performance.now() < deadline) await sleep(5);
-  if (!ok()) failures.push(`timed out waiting for ${what}`);
-  return ok();
-}
+const { send } = helper;
+const until = (what: string, ok: () => boolean, ms: number) => wait(ok, ms, what);
 
 await until("the first frame", () => frames.length > 0, 5000);
 send({ bitrate });
@@ -82,9 +73,7 @@ send({ bitrate: 5_000_000 });
 send({ keyframe: true });
 await sleep(2000);
 const reference = frames.length - 1;
-helper.stdin.end();
-await Promise.race([helper.exited, sleep(3000).then(() => helper.kill())]);
-await reader;
+await helper.stop();
 page.kill();
 await page.exited;
 
@@ -117,5 +106,4 @@ const tail = during.filter((f) => f.at - landedAt > STILL_MS - 1000);
 console.log(`last second of it: ${tail.length} frames, ${tail.reduce((n, f) => n + f.bytes, 0)} bytes`);
 console.log(`reference: ${frames[reference]?.bytes} bytes. Pictures: ${png("first")}, ${png("settled")}, ${png("reference")}`);
 if (!(psnr[settled]! > psnr[first]! + 3)) failures.push(`the still picture did not get sharper: ${psnr[first]?.toFixed(1)} dB on landing, ${psnr[settled]?.toFixed(1)} dB ${STILL_MS} ms later`);
-console.log(failures.length ? `FAIL\n  ${failures.join("\n  ")}` : "PASS");
-process.exit(failures.length ? 1 : 0);
+finish();

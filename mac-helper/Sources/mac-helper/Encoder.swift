@@ -4,17 +4,22 @@ import VideoToolbox
 
 /// H.264 encoder that emits one Annex B access unit per frame, SPS and PPS before each key frame.
 final class Encoder {
-    private var session: VTCompressionSession?
+    private let session: VTCompressionSession
     private let emit: (_ key: Bool, _ captureMs: Double, _ view: FrameView, _ accessUnit: Data) -> Void
+    private let lost: (Encoder, _ status: OSStatus, _ key: Bool) -> Void
 
     /// What the encoder refused at setup, for the log.
     private(set) var problems: [String] = []
 
-    // Not kVTVideoEncoderSpecification_EnableLowLatencyRateControl. Measured here at 350 kbps: it let the first
-    // frame of a new picture run to 45 to 90 KB, against 17 to 39 KB without it, and then dropped every frame
-    // for over a second to pay for it. A dropped frame of a screen that then stays still is never sent again.
-    init?(bitrate: Int, emit: @escaping (Bool, Double, FrameView, Data) -> Void) {
+    /// Every frame that `encode` accepts ends in one call, on a thread of VideoToolbox: `emit` with the frame,
+    /// or `lost` when there is none, with why. A `status` of noErr there is a frame the encoder dropped.
+    ///
+    /// Not kVTVideoEncoderSpecification_EnableLowLatencyRateControl. Measured here at 350 kbps: it let the first
+    /// frame of a new picture run to 45 to 90 KB, against 17 to 39 KB without it, and then dropped every frame
+    /// for over a second to pay for it. A dropped frame of a screen that then stays still is never sent again.
+    init?(bitrate: Int, emit: @escaping (Bool, Double, FrameView, Data) -> Void, lost: @escaping (Encoder, OSStatus, Bool) -> Void) {
         self.emit = emit
+        self.lost = lost
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(Video.width), height: Int32(Video.height),
@@ -42,26 +47,27 @@ final class Encoder {
     }
 
     deinit {
-        if let session { VTCompressionSessionInvalidate(session) }
+        VTCompressionSessionInvalidate(session)
     }
 
     func setBitrate(_ bitrate: Int) {
-        guard let session else { return }
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
-        // Hard cap: bytes per one-second window, 20% above the average.
+        // Hard cap: bytes per one-second window, 20% above the average. A second, shorter window (12 KB per
+        // quarter second) halved the first frame of a new picture, and small text was readable later for it.
         let limit = [bitrate * 12 / 80, 1] as CFArray
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limit)
     }
 
+    /// A status other than noErr: the frame was not accepted, and neither `emit` nor `lost` is called for it.
     func encode(_ pixelBuffer: CVPixelBuffer, pts: CMTime, captureMs: Double, view: FrameView, forceKey: Bool) -> OSStatus {
-        guard let session else { return kVTInvalidSessionErr }
         let frameProperties = forceKey ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        let emit = self.emit
         return VTCompressionSessionEncodeFrame(
             session, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: .invalid,
             frameProperties: frameProperties, infoFlagsOut: nil
-        ) { status, _, sample in
-            guard status == noErr, let sample, let unit = Encoder.annexB(sample) else { return }
+        ) { [self] status, flags, sample in
+            guard status == noErr, !flags.contains(.frameDropped), let sample, let unit = Encoder.annexB(sample) else {
+                return lost(self, status, forceKey)
+            }
             emit(unit.key, captureMs, view, unit.data)
         }
     }
@@ -99,23 +105,22 @@ final class Encoder {
             }
         }
 
-        let total = CMBlockBufferGetDataLength(block)
-        var avcc = Data(count: total)
-        let copied = avcc.withUnsafeMutableBytes {
-            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: $0.baseAddress!)
+        // The block holds NAL units, each after its length. Annex B wants a start code there, which is as long.
+        guard lengthSize == 4 else { return nil }
+        let total = CMBlockBufferGetDataLength(block), start = out.count
+        out.count += total
+        let converted = out.withUnsafeMutableBytes { raw -> Bool in
+            let units = raw.baseAddress! + start
+            guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: total, destination: units) == kCMBlockBufferNoErr else { return false }
+            var offset = 0
+            while offset + 4 <= total {
+                let length = Int(UInt32(bigEndian: units.loadUnaligned(fromByteOffset: offset, as: UInt32.self)))
+                guard length > 0, offset + 4 + length <= total else { return false }
+                (units + offset).copyMemory(from: startCode, byteCount: 4)
+                offset += 4 + length
+            }
+            return true
         }
-        guard copied == kCMBlockBufferNoErr else { return nil }
-        let prefix = Int(lengthSize)
-        var offset = 0
-        while offset + prefix <= total {
-            var length = 0
-            for i in 0..<prefix { length = (length << 8) | Int(avcc[offset + i]) }
-            offset += prefix
-            guard length > 0, offset + length <= total else { return nil }
-            out.append(contentsOf: startCode)
-            out.append(avcc.subdata(in: offset..<(offset + length)))
-            offset += length
-        }
-        return (key, out)
+        return converted ? (key, out) : nil
     }
 }
