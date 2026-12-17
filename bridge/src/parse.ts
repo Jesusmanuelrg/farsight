@@ -24,6 +24,8 @@ const MAX_RECORD_BYTES = 8 * 1024 * 1024;
 const RECORD_HEADER_BYTES = 5;
 const VIDEO_VIEW_AT = 9;
 const VIDEO_HEADER_BYTES = VIDEO_VIEW_AT + FRAME_VIEW_BYTES;
+// An offer with its candidates is the longest message a client sends.
+const MAX_CLIENT_MSG = 16_000;
 const COMMANDS = new Set<string>(COMMAND_LIST);
 const text = new TextDecoder();
 
@@ -90,7 +92,7 @@ export function createRecordParser(onRecord: (record: HelperRecord) => void) {
 }
 
 export function parseClientMsg(raw: string | Uint8Array): ClientMsg | null {
-  if (typeof raw !== "string" || raw.length > 1000) return null;
+  if (typeof raw !== "string" || raw.length > MAX_CLIENT_MSG) return null;
   let v: any;
   try {
     v = JSON.parse(raw);
@@ -106,6 +108,7 @@ export function parseClientMsg(raw: string | Uint8Array): ClientMsg | null {
   if (v?.t === "zoom" && Number.isFinite(v.by) && v.by > 0) {
     return { t: "zoom", by: Math.min(Math.max(v.by, 1 / VIEW.maxZoomBy), VIEW.maxZoomBy) };
   }
+  if (v?.t === "rtc" && (typeof v.sdp === "string" || v.sdp === null)) return { t: "rtc", sdp: v.sdp };
   if (v?.t === "talk" && typeof v.on === "boolean") return { t: "talk", on: v.on };
   if (v?.t === "ping" && Number.isFinite(v.id)) return { t: "ping", id: v.id };
   return null;

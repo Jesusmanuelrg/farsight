@@ -35,7 +35,16 @@ console.log(player ? `voice plays into ${voiceDevice}` : `no audio device named 
 const bitrate = process.env.VIDEO_BITRATE === undefined ? undefined : Number(process.env.VIDEO_BITRATE);
 if (bitrate !== undefined && !(bitrate >= 50_000 && bitrate <= 5_000_000)) throw new Error(`VIDEO_BITRATE is not between 50000 and 5000000: ${process.env.VIDEO_BITRATE}`);
 
-const bridge = startBridge({ port, hostname: process.env.HOST, helper, accessKey, bitrate, player, helperEnv: { VOICE_DEVICE: voiceDevice } });
+const bridge = startBridge({
+  port,
+  hostname: process.env.HOST,
+  helper,
+  accessKey,
+  bitrate,
+  direct: process.env.DIRECT !== "0",
+  player,
+  helperEnv: { VOICE_DEVICE: voiceDevice },
+});
 console.log(`bridge on http://localhost:${bridge.port}/?k=${accessKey}, helper ${helper}`);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

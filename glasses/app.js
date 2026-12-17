@@ -1,5 +1,6 @@
 // Constants come from app/shared/protocol.ts. The bridge serves it as /protocol.js, with the types stripped.
 import { DOUBLE_PINCH_MS, KEYMAP, PINCH_KEY, TALK, TAP_MS } from "./protocol.js";
+import { createDirect } from "./direct.js";
 import { createScreen, h264Supported } from "./screen.js";
 
 const STRIP_VISIBLE_MS = 2000;
@@ -133,6 +134,7 @@ function restartVideo() {
 }
 const report = (line) => fetch(`/gesture-log${location.search}`, { method: "POST", body: line, keepalive: true }).catch(() => {});
 const screen = createScreen($("screen"), { painted: recordPaint, broken: restartVideo, send: sendJson, report });
+const direct = createDirect({ send: sendJson, frame: (data) => canDecode && screen.frame(data, true), report });
 
 // Frames given to the decoder and frames it gave back. A decoder that holds frames shows as a lasting gap.
 let reportedGap = null;
@@ -158,6 +160,7 @@ function connect() {
     pingSentAt.clear();
     if (canDecode) screen.reset();
     socket.send(JSON.stringify({ t: "hello", h264: canDecode }));
+    if (canDecode) direct.start();
     sendPing();
     if (canDecode) pin(null);
     showStrip();
@@ -170,10 +173,12 @@ function connect() {
     else if (msg.t === "notice") showNotice(msg.text, msg.level);
     else if (msg.t === "talk") onTalk(msg.on);
     else if (msg.t === "pong") onPong(msg);
+    else if (msg.t === "rtc") direct.answer(msg.sdp);
   };
   socket.onclose = () => {
     if (ws !== socket) return;
     ws = null;
+    direct.close();
     stopRecording();
     onTalk(false);
     if (canDecode) pin("Reconnecting");

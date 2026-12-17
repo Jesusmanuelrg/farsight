@@ -50,6 +50,8 @@ glasses (web page)  <── WebSocket ──>  bridge (Bun)  <── stdio ─�
 
 The helper runs only while a pair of glasses is connected.
 
+When the glasses and the Mac are on one network, the video can skip the tunnel. The glasses offer a WebRTC data channel with no servers, the bridge answers over the WebSocket (`bridge/src/direct.ts`, with werift), and while the channel is open the same video messages go there. The WebSocket stays for everything else, and carries the video again the moment the channel is gone.
+
 ## Requirements
 
 - macOS 14 or later, with the Swift toolchain
@@ -79,6 +81,7 @@ macOS asks for two permissions for the app that starts the bridge. Screen Record
 | `HOST` | `127.0.0.1` | Interface the bridge listens on |
 | `VOICE_DEVICE` | `BlackHole 2ch` | Audio device the voice is played into |
 | `HELPER` | the release build of `mac-helper` | Helper to run. `bun run dev` uses a fake one with a test picture |
+| `DIRECT` | on | `0`: never answer the glasses' offer of a direct path. All video stays on the WebSocket |
 | `VIDEO_BITRATE` | `350000` | Bits per second of the screen. A still picture is refined until it is sharp, and this sets how fast |
 
 ## Checks
@@ -89,15 +92,17 @@ bun run typecheck
 bun mac-helper/check/check.ts
 bun mac-helper/check/steps.ts
 bun mac-helper/check/second-helper.ts
+bun mac-helper/check/sharp.ts
+bun bridge/dev/screen-check.ts
 ```
 
-The first two need no permissions. The `mac-helper/check` scripts run the real helper and capture the screen for a few seconds.
+The first two need no permissions. The `mac-helper/check` scripts run the real helper and capture the screen for a few seconds. `sharp.ts` opens a page of 11 point text, moves the view onto it and reports how fast the stream makes it readable, with pictures. `screen-check.ts` runs a bridge of its own with the real helper and reports the frame rate, the frame sizes, the age of a frame on arrival, and how long a zoom and a pan take to show.
 
-`/gestures?k=<key>` on the glasses shows every input event the Neural Band delivers to a page.
+`/gestures?k=<key>` on the glasses shows every input event the Neural Band delivers to a page. `/probe?k=<key>` reports what the glasses offer for a direct path, whether a channel to the Mac opens, and what it and the tunnel carry. Both write to the bridge's log, as does the viewer: every five seconds of video it logs the frame count and the age of the frames, and after a zoom or a pan the time until the Mac showed it.
 
 ## Security
 
-The access key is the only thing between the internet and your screen, so treat the address like a password. The bridge listens on the Mac itself and expects a tunnel that adds TLS. During a talk the Mac's input device is the virtual microphone, and it is put back when the talk ends, also after a crash.
+The access key is the only thing between the internet and your screen, so treat the address like a password. The bridge listens on the Mac itself and expects a tunnel that adds TLS. For the direct path it also opens a UDP port on the local network for each offer. The offer comes over the WebSocket, so only a page with the key can make one, and the channel is encrypted to the certificate named in it. During a talk the Mac's input device is the virtual microphone, and it is put back when the talk ends, also after a crash.
 
 ## Limits
 

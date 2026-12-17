@@ -14,6 +14,7 @@ import {
   type HelperStatus,
   type ServerMsg,
 } from "../../shared/protocol.ts";
+import { createDirect } from "./direct.ts";
 import { createRecordParser, parseClientMsg, type HelperRecord } from "./parse.ts";
 
 const APP_DIR = join(import.meta.dir, "..", "..");
@@ -26,9 +27,12 @@ const STATIC: Record<string, string> = {
   "/app.js": "app.js",
   "/screen.js": "screen.js",
   "/gestures": "gestures.html", // shows which input events the glasses deliver
+  "/probe": "probe.html", // reports what the glasses offer for a direct path, and what the tunnel carries
+  "/direct.js": "direct.js",
 };
 
 const KEY_REQUEST_GAP_MS = 500;
+const PROBE_MAX_BYTES = 2_000_000;
 const BACKOFF_MIN_MS = 250;
 const BACKOFF_MAX_MS = 5000;
 const STABLE_RUN_MS = 5000;
@@ -51,6 +55,8 @@ export type BridgeOptions = {
   player?: string[];
   // Bits per second of video. Default: VIDEO.bitrate. Small text gets sharp as fast as this allows.
   bitrate?: number;
+  // Answer the glasses' offers for the direct path. Default: yes. Without it all video stays on the WebSocket.
+  direct?: boolean;
   // A client with more than this queued is behind by about one second of video.
   slowClientBytes?: number;
   // The player gets this long after the last chunk to play out what it has queued before its input closes.
@@ -123,7 +129,8 @@ export function startBridge(options: BridgeOptions) {
     for (const ws of clients) {
       const client = ws.data;
       if (!client.saidHello || !client.h264) continue;
-      const queued = ws.getBufferedAmount();
+      const channel = direct.channel(client.id);
+      const queued = channel ? channel.queued(slowClientBytes) : ws.getBufferedAmount();
       if (!client.needsKey && queued > slowClientBytes) {
         client.needsKey = true;
         log(`client ${client.id} is slow, ${queued} bytes queued. Holding video until a key frame`);
@@ -136,10 +143,21 @@ export function startBridge(options: BridgeOptions) {
         }
         client.needsKey = false;
       }
-      ws.send(frame);
+      if (channel) channel.send(frame);
+      else ws.send(frame);
     }
     if (someoneNeedsKey && performance.now() - lastKeyRequestAt > KEY_REQUEST_GAP_MS) requestKeyFrame();
   }
+
+  // Frames in flight on the path a client just left may arrive after frames on its new one. A key frame
+  // starts the new path, and the glasses drop what is older than the newest frame they hold.
+  const direct = createDirect({
+    log,
+    changed(id) {
+      for (const ws of clients) if (ws.data.id === id) ws.data.needsKey = true;
+      requestKeyFrame();
+    },
+  });
 
   function onRecord(proc: Proc, record: HelperRecord) {
     if (record.type === "video") return relayVideo(record);
@@ -336,6 +354,13 @@ export function startBridge(options: BridgeOptions) {
           return new Response("ok");
         });
       }
+      if (pathname === "/probe-bytes") {
+        if (!authorized) return new Response("wrong key", { status: 403 });
+        // Random, so that nothing on the way can compress it.
+        const body = new Uint8Array(Math.min(Math.max(Number(searchParams.get("n")) || 0, 0), PROBE_MAX_BYTES));
+        for (let at = 0; at < body.length; at += 65_536) crypto.getRandomValues(body.subarray(at, at + 65_536));
+        return new Response(body, { headers: { "cache-control": "no-store", "content-type": "application/octet-stream" } });
+      }
       if (pathname !== "/ws") return serveStatic(pathname);
       if (!authorized) return new Response("wrong key", { status: 403 });
       const data: Client = { id: nextClientId++, h264: false, saidHello: false, needsKey: true };
@@ -363,6 +388,11 @@ export function startBridge(options: BridgeOptions) {
           case "zoom":
             tellHelper({ zoom: msg.by });
             break;
+          case "rtc":
+            if (options.direct === false) break;
+            if (msg.sdp === null) return direct.drop(ws.data.id);
+            void direct.answer(ws.data.id, msg.sdp).then((sdp) => sdp && clients.has(ws) && send(ws, { t: "rtc", sdp }));
+            break;
           case "talk":
             if (msg.on) startTalk(ws);
             else if (talk?.owner === ws) endTalk();
@@ -381,6 +411,7 @@ export function startBridge(options: BridgeOptions) {
       },
       close(ws) {
         clients.delete(ws);
+        direct.drop(ws.data.id);
         if (talk?.owner === ws) endTalk();
         log(`client ${ws.data.id} disconnected`);
         helperMaybeUnwanted();
@@ -393,6 +424,7 @@ export function startBridge(options: BridgeOptions) {
     helperPid: () => ("proc" in helper ? helper.proc.pid : undefined),
     async stop() {
       endTalk();
+      direct.stop();
       const was = helper;
       helper = { at: "closed" };
       if ("timer" in was) clearTimeout(was.timer);

@@ -54,6 +54,7 @@ export type ClientMsg =
   | { t: "cmd"; name: Command }
   | { t: "pan"; dx: number; dy: number }
   | { t: "zoom"; by: number } // closer by this factor, farther below one. zoom.in is by VIEW.step
+  | { t: "rtc"; sdp: string | null } // an offer for the direct path, with its candidates. null: the path is gone, use the socket
   | { t: "talk"; on: boolean }
   | { t: "ping"; id: number };
 
@@ -61,6 +62,7 @@ export type ServerMsg =
   | ({ t: "status" } & HelperStatus)
   | { t: "notice"; level: "info" | "error"; text: string }
   | { t: "talk"; on: boolean } // on: the Mac is playing this client's voice. off: it stopped, for any reason
+  | { t: "rtc"; sdp: string } // the answer to an offer
   | { t: "pong"; id: number; serverNow: number };
 
 // Bridge to glasses, binary WebSocket message, little endian:
@@ -74,6 +76,16 @@ export const NO_CURSOR = 0xffff;
 export const FRAME_DELTA = 1;
 export const FRAME_KEY = 2;
 export const VIDEO = { width: 600, height: 600, fps: 30, codec: "avc1.42E01F", bitrate: 350_000 };
+
+// The direct path. Every video frame otherwise travels Mac, tunnel, glasses, also when both are on one network.
+// The glasses offer a WebRTC peer connection with no servers, so only addresses on the local network are tried, and
+// open a data channel on it. The offer and the answer travel on the WebSocket, which stays open for everything else.
+// While the channel named DIRECT.video is open the bridge sends the video messages there instead, unchanged.
+// A channel named DIRECT.probe is answered with DIRECT.probeBytes of filler in messages of kind FRAME_PROBE,
+// then one of kind FRAME_PROBE_END: a measure of what the path carries.
+export const DIRECT = { video: "video", probe: "probe", probeBytes: 1_000_000, chunkBytes: 16_000, openWithinMs: 8000, stalledMs: 2000 };
+export const FRAME_PROBE = 4;
+export const FRAME_PROBE_END = 5;
 
 // Helper stdout, a stream of records, little endian:
 //   u32 bodyLength | u8 type | body

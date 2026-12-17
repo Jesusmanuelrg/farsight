@@ -32,6 +32,7 @@ export function createScreen(canvas, { painted, broken, send, report }) {
 
   let decoder = null;
   let waitingForKey = true;
+  let newest = -1; // sequence number of the last frame given to the decoder
   const sent = new Map(); // by sequence number: what is known of a frame the decoder holds
   const counts = { decoded: 0, painted: 0 };
 
@@ -41,14 +42,16 @@ export function createScreen(canvas, { painted, broken, send, report }) {
   let settle = 0;
   let askedAt = null; // when the wearer first asked for another crop than the one shown
   let ages = [];
+  let direct = 0; // frames of `ages` that came on the direct path
   const middle = (sorted, q) => Math.round(sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]);
 
   // What the screen was like on this device, for whoever reads the bridge's log.
   setInterval(() => {
     if (!ages.length) return;
     const known = ages.filter((age) => age !== null).sort((a, b) => a - b);
-    report(`screen ${ages.length} frames in ${REPORT_EVERY_MS / 1000} s, age p50 ${known.length ? middle(known, 0.5) : "?"} p95 ${known.length ? middle(known, 0.95) : "?"} ms`);
+    report(`screen ${ages.length} frames in ${REPORT_EVERY_MS / 1000} s, ${direct} of them direct, age p50 ${known.length ? middle(known, 0.5) : "?"} p95 ${known.length ? middle(known, 0.95) : "?"} ms`);
     ages = [];
+    direct = 0;
   }, REPORT_EVERY_MS);
 
   function paint() {
@@ -90,6 +93,7 @@ export function createScreen(canvas, { painted, broken, send, report }) {
   function reset() {
     if (decoder && decoder.state !== "closed") decoder.close();
     waitingForKey = true;
+    newest = -1;
     sent.clear();
     forget();
     const mine = new VideoDecoder({
@@ -102,6 +106,7 @@ export function createScreen(canvas, { painted, broken, send, report }) {
         paint();
         counts.painted++;
         ages.push(painted(known.captureMs));
+        if (known.onDirect) direct++;
         if (askedAt && !sameCrop(known.crop, askedAt.crop)) {
           report(`view change shown by the Mac after ${Math.round(performance.now() - askedAt.at)} ms`);
           askedAt = null;
@@ -115,15 +120,20 @@ export function createScreen(canvas, { painted, broken, send, report }) {
     decoder = mine;
   }
 
-  function frame(data) {
+  // `onDirect`: the message came on the direct path, not on the WebSocket.
+  function frame(data, onDirect = false) {
     const view = new DataView(data);
     const kind = view.getUint8(0);
+    const seq = view.getUint32(9, true);
+    // Video changes between the WebSocket and the direct path at a key frame. What was still in flight on the
+    // path it left arrives late and is older than that key frame.
+    if (seq <= newest) return;
     if (waitingForKey && kind !== FRAME_KEY) return;
     if (decoder.decodeQueueSize > DECODE_QUEUE_LIMIT) return broken();
     waitingForKey = false;
-    const seq = view.getUint32(9, true);
+    newest = seq;
     counts.decoded++;
-    sent.set(seq, { captureMs: view.getFloat64(1, true), ...frameView(view) });
+    sent.set(seq, { captureMs: view.getFloat64(1, true), onDirect, ...frameView(view) });
     decoder.decode(
       new EncodedVideoChunk({
         type: kind === FRAME_KEY ? "key" : "delta",
