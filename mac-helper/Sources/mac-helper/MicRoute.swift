@@ -43,6 +43,19 @@ enum MicRoute {
         return AudioObjectSetPropertyData(system, &addr, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &id) == noErr
     }
 
+    /// The Mac's own microphone, for when the input to go back to is unplugged or was never known.
+    private static func builtInInput() -> AudioDeviceID? {
+        devices().first { device in
+            var transport: UInt32 = 0
+            var size = UInt32(MemoryLayout<UInt32>.size)
+            var type = address(kAudioDevicePropertyTransportType)
+            guard AudioObjectGetPropertyData(device, &type, 0, nil, &size, &transport) == noErr, transport == kAudioDeviceTransportTypeBuiltIn else { return false }
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+            var streamBytes: UInt32 = 0
+            return AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamBytes) == noErr && streamBytes > 0
+        }
+    }
+
     static var talkOpen: Bool { FileManager.default.fileExists(atPath: previousFile.path) }
 
     /// Returns nil when the virtual microphone is the input afterwards, else why not.
@@ -53,7 +66,8 @@ enum MicRoute {
         guard let current = defaultInput() else { return "cannot read the Mac's input device" }
         // Already there with a talk open: the file still names the input to go back to.
         if current == target, talkOpen { return nil }
-        guard let uid = string(current, kAudioDevicePropertyDeviceUID),
+        // The virtual microphone is never an input to go back to: nobody can speak into it.
+        guard let uid = string(current == target ? builtInInput() ?? current : current, kAudioDevicePropertyDeviceUID),
               (try? uid.write(to: previousFile, atomically: true, encoding: .utf8)) != nil else {
             return "cannot remember the current input, so it was left alone"
         }
@@ -66,7 +80,7 @@ enum MicRoute {
     static func release() -> String? {
         guard let uid = try? String(contentsOf: previousFile, encoding: .utf8) else { return nil }
         try? FileManager.default.removeItem(at: previousFile)
-        guard let previous = devices().first(where: { string($0, kAudioDevicePropertyDeviceUID) == uid }) else {
+        guard let previous = devices().first(where: { string($0, kAudioDevicePropertyDeviceUID) == uid }) ?? builtInInput() else {
             return "the previous input device is gone, so the input stays on \(virtualMicName)"
         }
         return setDefaultInput(previous) ? nil : "could not switch the input back"
