@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  30 fps &nbsp;·&nbsp; no phone app
+  30 fps &nbsp;·&nbsp; zoom and pan that follow your hand &nbsp;·&nbsp; no phone app
 </p>
 
 <br>
@@ -25,6 +25,14 @@ Your Mac shows up in the glasses. You talk, and Skydive hears you as if you were
 The glasses get about 500 kbps, and Skydive has no API.
 
 So the video path was rebuilt for a link that small, and your voice reaches the Mac as a microphone that does not exist. The first version ran at 1 fps. This one runs at 30.
+
+## Smooth under your hand
+
+Zoom and pan used to wait for the Mac. Each one started a new capture, and the picture caught up a moment later.
+
+Now the glasses move the picture themselves the moment your hand moves, and the Mac's next frame confirms it. The Mac captures the whole display once and cuts the view out of it, so a new view costs one frame. On the Mac that frame is ready about 5 ms after the command.
+
+A picture that stops changing keeps being refined until small text is sharp. And when the glasses and the Mac share a network, the video can skip the tunnel and go straight between them.
 
 ## The band
 
