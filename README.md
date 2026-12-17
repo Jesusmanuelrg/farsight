@@ -56,11 +56,13 @@ glasses (web page)  <── WebSocket ──>  bridge (Bun)  <── stdio ─�
 - `glasses` decodes with WebCodecs, records the microphone, and turns Neural Band input into commands.
 - `shared/protocol.ts` is the contract between the three.
 
-The helper runs only while a pair of glasses is connected.
+The helper runs only while a pair of glasses is connected, and the page lets go of its connection when it goes out of sight.
 
 The helper captures the whole display once and cuts the view out of it, so a zoom or a pan is one more frame, not a new capture. Each frame says which crop it shows (`shared/view.ts`). Swipes change the zoom and the display, and a pinch held and moved pans a zoomed view. The picture moves with the hand at once, and the Mac's next frame confirms it. A picture that has stopped changing is sent again until the encoder has nothing left to add, which is what makes small text sharp.
 
 When the glasses and the Mac are on one network, the video can skip the tunnel. The glasses offer a WebRTC data channel with no servers, the bridge answers over the WebSocket (`bridge/src/direct.ts`, with werift), and while the channel is open the same video messages go there. The WebSocket stays for everything else, and carries the video again the moment the channel is gone.
+
+A link that carries less than the video would show a picture that runs later and later. The glasses see it in the age of the frames and say so. The bridge then holds the video until all that was queued has arrived, lowers the bitrate, and starts again with a fresh picture. Each time the glasses fall behind the bitrate drops by about a third, down to 100 kbps. After 20 seconds without it, it climbs back in small steps to the configured one.
 
 ## Requirements
 
@@ -108,7 +110,7 @@ bun bridge/dev/screen-check.ts
 
 The first two need no permissions. The `mac-helper/check` scripts run the real helper and capture the screen for a few seconds. `sharp.ts` opens a page of 11 point text, moves the view onto it and reports how fast the stream makes it readable, with pictures. `screen-check.ts` runs a bridge of its own with the real helper and reports the frame rate, the frame sizes, the age of a frame on arrival, and how long a zoom and a pan take to show.
 
-`/gestures?k=<key>` on the glasses shows every input event the Neural Band delivers to a page. `/probe?k=<key>` reports what the glasses offer for a direct path, whether a channel to the Mac opens, and what it and the tunnel carry. Both write to the bridge's log, as does the viewer: every five seconds of video it logs the frame count and the age of the frames, and after a zoom or a pan the time until the Mac showed it.
+`/gestures?k=<key>` on the glasses shows every input event the Neural Band delivers to a page. `/probe?k=<key>` reports what the glasses offer for a direct path, whether a channel to the Mac opens, and what it and the tunnel carry. Both write to the bridge's log, as does the viewer: every five seconds of video it logs the frame count and the age of the frames, after a zoom or a pan the time until the Mac showed it, and the battery level whenever it changes, with the minutes the level before it lasted. The bridge logs every change of the bitrate.
 
 ## Security
 
@@ -118,7 +120,7 @@ The access key is the only thing between the internet and your screen, so treat 
 
 - Skydive has no API. The helper presses items in its English Session menu, so a Skydive update can break it.
 - One viewer talks at a time.
-- A display plugged in after the helper started is not seen until the next connection.
+- When a display is plugged in, unplugged or rearranged, the helper restarts and the picture comes back a moment later.
 
 <br>
 
