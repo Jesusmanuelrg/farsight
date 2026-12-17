@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  30 fps &nbsp;·&nbsp; 75 ms &nbsp;·&nbsp; no phone app
+  30 fps &nbsp;·&nbsp; no phone app
 </p>
 
 <br>
@@ -49,6 +49,8 @@ glasses (web page)  <── WebSocket ──>  bridge (Bun)  <── stdio ─�
 - `shared/protocol.ts` is the contract between the three.
 
 The helper runs only while a pair of glasses is connected.
+
+The helper captures the whole display once and cuts the view out of it, so a zoom or a pan is one more frame, not a new capture. Each frame says which crop it shows (`shared/view.ts`). Swipes change the zoom and the display, and a pinch held and moved pans a zoomed view. The picture moves with the hand at once, and the Mac's next frame confirms it. A picture that has stopped changing is sent again until the encoder has nothing left to add, which is what makes small text sharp.
 
 When the glasses and the Mac are on one network, the video can skip the tunnel. The glasses offer a WebRTC data channel with no servers, the bridge answers over the WebSocket (`bridge/src/direct.ts`, with werift), and while the channel is open the same video messages go there. The WebSocket stays for everything else, and carries the video again the moment the channel is gone.
 
