@@ -54,10 +54,12 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func start() {
         queue.async { [self] in
-            encoder = Encoder(bitrate: Video.bitrate) { [writer] key, captureMs, view, unit in
+            encoder = Encoder(bitrate: Video.bitrate) { [self] key, captureMs, view, unit in
                 writer.video(key: key, captureMs: captureMs, view: view, accessUnit: unit)
+                if unit.count > Helper.refinedBytes { queue.async { [self] in lastGainAt = .now() } }
             }
             if encoder == nil { writer.log("could not create the H.264 encoder") }
+            for problem in encoder?.problems ?? [] { writer.log(problem) }
             cropper = Cropper()
             if cropper == nil { writer.log("could not create the picture buffers") }
             // A helper that died during a talk left Skydive listening and the input on the virtual microphone.
@@ -300,25 +302,43 @@ final class Helper: NSObject, SCStreamOutput, SCStreamDelegate {
         encode(pts: CMClockGetTime(CMClockGetHostTimeClock()))
     }
 
-    /// Some decoders, the one in the glasses among them, show a frame only once the next one arrives.
-    /// On a screen that went still the newest frame would never show, so the picture stays one change behind.
-    /// A short while after the last real frame, the same picture is sent once more to push it out. It costs a few bytes.
-    private static let pushOutAfterMs = 50
-    private var pushOutGeneration = 0
+    /// The encoder holds a changing picture to the bitrate, so the frame a change ends on is soft, and small text
+    /// in it cannot be read. Given the same picture again it spends the next frames' share on what is still
+    /// missing. So a picture that stopped changing is sent again, at the frame rate, for as long as that adds
+    /// something: until no frame has been larger than `refinedBytes` for `refinedAfterMs`. How fast the picture
+    /// gets sharp is set by the bitrate alone.
+    /// The first repeat is always sent: some decoders, the one in the glasses among them, show a frame only once
+    /// the next one arrives, so without it the picture would stay one change behind.
+    private static let refinedBytes = 600
+    private static let refinedAfterMs = 1000
+    private static let refineForMs = 8000
+    private static let frameNs = UInt64(1_000_000_000 / Video.fps)
+    private var lastGainAt = DispatchTime(uptimeNanoseconds: 0)
+    private var lastChangeAt = DispatchTime(uptimeNanoseconds: 0)
+    private var refining = false
 
-    /// Encodes the view of the last captured display.
-    private func encode(pts: CMTime, pushOut: Bool = false) {
+    private func refine() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let sinceChange = now - lastChangeAt.uptimeNanoseconds
+        // A change in the last frame interval has made its own frame.
+        if sinceChange >= Helper.frameNs - 2_000_000 { encode(pts: CMClockGetTime(CMClockGetHostTimeClock()), change: false) }
+        let gaining = now - lastGainAt.uptimeNanoseconds < UInt64(Helper.refinedAfterMs) * 1_000_000
+        guard gaining, sinceChange < UInt64(Helper.refineForMs) * 1_000_000 else { return refining = false }
+        queue.asyncAfter(deadline: .now() + .nanoseconds(Int(Helper.frameNs))) { [self] in refine() }
+    }
+
+    /// Encodes the view of the last captured display. `change`: the picture may differ from the one before.
+    private func encode(pts: CMTime, change: Bool = true) {
         guard let encoder, let cropper, let lastBuffer, !switching, view.display == captured else { return }
         let display = displays[view.display]
         guard let picture = cropper.picture(from: lastBuffer, crop: view.crop, displaySize: display.size) else {
             return writer.log("could not cut the view out of the display")
         }
-        pushOutGeneration += 1
-        if !pushOut {
-            let generation = pushOutGeneration
-            queue.asyncAfter(deadline: .now() + .milliseconds(Helper.pushOutAfterMs)) { [self] in
-                guard generation == pushOutGeneration else { return }
-                encode(pts: CMClockGetTime(CMClockGetHostTimeClock()), pushOut: true)
+        if change {
+            lastChangeAt = .now()
+            if !refining {
+                refining = true
+                queue.asyncAfter(deadline: .now() + .nanoseconds(Int(Helper.frameNs))) { [self] in refine() }
             }
         }
         let hostNow = CMClockGetTime(CMClockGetHostTimeClock())

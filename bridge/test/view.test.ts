@@ -82,6 +82,20 @@ test("each frame says which crop it shows, and a pan and a zoom reach the helper
   expect(logs.filter((line) => line.startsWith("helper: zoom"))).toHaveLength(1);
 });
 
+test("the helper is told the bitrate the bridge was started with, again after a restart", async () => {
+  const logs: string[] = [];
+  const bridge = startBridge({ port: 0, helper: join(import.meta.dir, "..", "dev", "fake-helper.ts"), accessKey: KEY, bitrate: 1_500_000, log: (line) => logs.push(line) });
+  cleanup.push(() => bridge.stop());
+  const client = await TestClient.connect(bridge.port);
+  cleanup.push(() => client.close());
+  client.send({ t: "hello", h264: true });
+  await client.next("frame");
+  process.kill(bridge.helperPid()!, "SIGKILL");
+  await client.next("notice");
+  await client.next("frame", 10_000);
+  expect(logs.filter((line) => line === "helper: bitrate 1500000")).toHaveLength(2);
+});
+
 test("the page gets the view arithmetic as a module that imports its neighbour by the name the bridge serves", async () => {
   const bridge = startBridge({ port: 0, helper: "/nonexistent", accessKey: KEY, log: () => {} });
   cleanup.push(() => bridge.stop());

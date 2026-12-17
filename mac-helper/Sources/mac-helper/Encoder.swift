@@ -7,6 +7,12 @@ final class Encoder {
     private var session: VTCompressionSession?
     private let emit: (_ key: Bool, _ captureMs: Double, _ view: FrameView, _ accessUnit: Data) -> Void
 
+    /// What the encoder refused at setup, for the log.
+    private(set) var problems: [String] = []
+
+    // Not kVTVideoEncoderSpecification_EnableLowLatencyRateControl. Measured here at 350 kbps: it let the first
+    // frame of a new picture run to 45 to 90 KB, against 17 to 39 KB without it, and then dropped every frame
+    // for over a second to pay for it. A dropped frame of a screen that then stays still is never sent again.
     init?(bitrate: Int, emit: @escaping (Bool, Double, FrameView, Data) -> Void) {
         self.emit = emit
         var created: VTCompressionSession?
@@ -28,7 +34,8 @@ final class Encoder {
             kVTCompressionPropertyKey_YCbCrMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
         ]
         for (key, value) in properties {
-            VTSessionSetProperty(session, key: key, value: value as CFTypeRef)
+            let status = VTSessionSetProperty(session, key: key, value: value as CFTypeRef)
+            if status != noErr { problems.append("the encoder refused \(key): \(status)") }
         }
         setBitrate(bitrate)
         VTCompressionSessionPrepareToEncodeFrames(session)

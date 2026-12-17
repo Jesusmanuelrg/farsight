@@ -32,7 +32,10 @@ function voicePlayer(): string[] | undefined {
 const player = voicePlayer();
 console.log(player ? `voice plays into ${voiceDevice}` : `no audio device named ${voiceDevice}, voice is off`);
 
-const bridge = startBridge({ port, hostname: process.env.HOST, helper, accessKey, player, helperEnv: { VOICE_DEVICE: voiceDevice } });
+const bitrate = process.env.VIDEO_BITRATE === undefined ? undefined : Number(process.env.VIDEO_BITRATE);
+if (bitrate !== undefined && !(bitrate >= 50_000 && bitrate <= 5_000_000)) throw new Error(`VIDEO_BITRATE is not between 50000 and 5000000: ${process.env.VIDEO_BITRATE}`);
+
+const bridge = startBridge({ port, hostname: process.env.HOST, helper, accessKey, bitrate, player, helperEnv: { VOICE_DEVICE: voiceDevice } });
 console.log(`bridge on http://localhost:${bridge.port}/?k=${accessKey}, helper ${helper}`);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

@@ -49,6 +49,8 @@ export type BridgeOptions = {
   accessKey: string;
   // Command that plays one talk, a WebM/Opus stream on its stdin, into the virtual microphone. Unset: no voice.
   player?: string[];
+  // Bits per second of video. Default: VIDEO.bitrate. Small text gets sharp as fast as this allows.
+  bitrate?: number;
   // A client with more than this queued is behind by about one second of video.
   slowClientBytes?: number;
   // The player gets this long after the last chunk to play out what it has queued before its input closes.
@@ -77,7 +79,7 @@ const wallClock = () => performance.timeOrigin + performance.now();
 
 export function startBridge(options: BridgeOptions) {
   const log = options.log ?? ((line: string) => console.log(line));
-  const slowClientBytes = options.slowClientBytes ?? VIDEO.bitrate / 8;
+  const slowClientBytes = options.slowClientBytes ?? (options.bitrate ?? VIDEO.bitrate) / 8;
   const graceMs = options.helperGraceMs ?? GRACE_MS;
   const helperCmd = options.helper.endsWith(".ts") ? [process.execPath, options.helper] : [options.helper];
   const clients = new Set<Socket>();
@@ -165,6 +167,7 @@ export function startBridge(options: BridgeOptions) {
     }
     helper = { at: "running", proc, startedAt, status: null };
     log(`helper started, pid ${proc.pid}`);
+    if (options.bitrate) tellHelper({ bitrate: options.bitrate });
     void (async () => {
       const feed = createRecordParser((record) => onRecord(proc, record));
       try {

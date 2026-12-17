@@ -137,6 +137,8 @@ for await (const line of console) {
     emitLog(`pan ${command.pan.dx} ${command.pan.dy}`);
   } else if (command.zoom) {
     emitLog(`zoom ${command.zoom}`);
+  } else if (command.bitrate) {
+    emitLog(`bitrate ${command.bitrate}`);
   } else if (command.skydive) {
     emitLog(`skydive ${command.skydive}`);
     status.skydive = command.skydive === "voice.start" ? "voice" : "idle";

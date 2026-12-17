@@ -79,6 +79,7 @@ macOS asks for two permissions for the app that starts the bridge. Screen Record
 | `HOST` | `127.0.0.1` | Interface the bridge listens on |
 | `VOICE_DEVICE` | `BlackHole 2ch` | Audio device the voice is played into |
 | `HELPER` | the release build of `mac-helper` | Helper to run. `bun run dev` uses a fake one with a test picture |
+| `VIDEO_BITRATE` | `350000` | Bits per second of the screen. A still picture is refined until it is sharp, and this sets how fast |
 
 ## Checks
 
